@@ -1,6 +1,14 @@
 # How it works
 
-GitLayer is a small program that calls the official Git. It does not implement objects, indexes, history, merges or commits: all of that is Git's. The code is in `src/core.ts` (what each operation does) and `src/cli.ts` (commands and messages), in TypeScript that Node.js runs directly, without a build or runtime dependencies.
+GitLayer is a small program that calls the official Git. It does not implement objects, indexes, history, merges or commits: all of that is Git's. It is written in Rust, with only the standard library: a single file of about 1 MB that Git finds by its name, `git-layer`, and runs when you type `git layer`. Nothing stays open.
+
+| File | What |
+| --- | --- |
+| `src/engine.rs` | What each operation does |
+| `src/main.rs` | Commands and messages |
+| `src/git.rs` | Running Git |
+| `src/files.rs` | Paths and disk access |
+| `src/json.rs` | The answer of `status --json` |
 
 ## A layer that is off
 

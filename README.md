@@ -25,16 +25,15 @@ git layer on ai                      # and comes back
 
 ## Install
 
-You need [Git](https://git-scm.com) 2.36 or newer and [Node.js](https://nodejs.org) 22.18 or newer.
+You need [Git](https://git-scm.com) 2.36 or newer. GitLayer is one small program, with nothing else to install.
 
-```powershell
-git clone https://github.com/rabrunos/GitLayer.git
-cd GitLayer
-```
+1. Download `git-layer-windows-x64.zip` from the [latest release](https://github.com/rabrunos/GitLayer/releases/latest).
+2. Extract `git-layer.exe` to a folder of its own, such as `%LOCALAPPDATA%\GitLayer`.
+3. Add that folder to your `PATH`: open **Edit environment variables for your account** from the Start menu, choose **Path**, **Edit**, **New**, and paste its full path.
 
-Then add its `bin` folder to your `PATH`. On Windows, open **Edit environment variables for your account** from the Start menu, choose **Path**, **Edit**, **New**, and paste the full path of the `bin` folder.
+Open a new terminal and run `git layer help`. Git finds the program by its name and runs it only when you type the command: nothing stays open. To update, replace the file. Installing with `winget` is on the [roadmap](docs/roadmap.md).
 
-Open a new terminal and run `git layer help`. To update, run `git pull` in that folder. A simpler installation is on the [roadmap](docs/roadmap.md).
+With [Rust](https://rust-lang.org), you can also build it yourself: `cargo install --path .` in a clone of this repository.
 
 ## Commands
 

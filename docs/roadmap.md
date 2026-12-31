@@ -4,7 +4,7 @@ The first rule for everything here: **never destroy a file of the user.** The or
 
 1. **Map the problems.** Many scenarios, common and rare, run without changing GitLayer, to learn what works and what does not. Whatever can lose a file is fixed first.
 2. **An issue for each known problem**, with a priority, so that anyone can see what is known and what comes next.
-3. **Simple installation, and fewer requirements.** Git does not need Node.js, so GitLayer should not either, if that costs nothing in speed or safety. Options: an executable with everything inside, a small native program, or keeping Node.js.
+3. **Install with `winget install gitlayer`.** The program no longer needs Node.js, and its releases come ready to run. What is left is to publish it in the Windows package manager.
 4. **Import a layer from another repository** by its address, on GitHub, GitLab or any Git server. Git already does it when both repositories use the same object format (SHA-1 or SHA-256):
 
    ```powershell

@@ -36,6 +36,7 @@ const HELP: &str = "GitLayer — use layer/<name> branches as layers on top of t
   git layer commit                        go through the layers that have staged files
   git layer diff|restore|log <name> [Git options]
   git layer --cwd <folder> <command>
+  git layer version
 
 A layer is still a branch: git switch layer/<name> selects it as usual.
 ";
@@ -312,6 +313,10 @@ fn run() -> Result<i32> {
     let command = args.next().unwrap_or_default();
     if matches!(command.as_str(), "" | "help" | "--help" | "-h") {
         say(HELP);
+        return Ok(0);
+    }
+    if matches!(command.as_str(), "version" | "--version") {
+        say(concat!("GitLayer ", env!("CARGO_PKG_VERSION")));
         return Ok(0);
     }
     let mut rest: Vec<String> = args.collect();
