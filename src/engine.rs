@@ -1639,7 +1639,10 @@ impl GitLayer {
         let before = &self.layers[at].files;
         let hidden: HashSet<String> = before.hidden.iter().cloned().collect();
         let visible: HashSet<String> = before.visible.iter().cloned().collect();
-        let code = self.repo.hand_over(Some(&self.layers[at]), "restore", args)?;
+        // Without this, Git does not find a hidden file that no commit of the layer has.
+        let reach_hidden = only_index.then(|| "--ignore-skip-worktree-bits".to_owned());
+        let args: Vec<String> = reach_hidden.into_iter().chain(args.iter().cloned()).collect();
+        let code = self.repo.hand_over(Some(&self.layers[at]), "restore", &args)?;
 
         // Git forgets that a file is hidden when it takes it from a commit, and may bring to the index a path where the
         // user has another file.
