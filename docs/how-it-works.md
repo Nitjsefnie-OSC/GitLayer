@@ -26,7 +26,7 @@ There is no state file. What GitLayer needs to remember is in places Git already
 | `skip-worktree` bit in the layer's index | Which files are hidden. |
 | A block in `.git/info/exclude` | Paths of the layers, so that `git add .` and `git status` ignore them. Your own rules there are kept. |
 | `hook.gitlayer` in the repository's configuration | Calls GitLayer after a branch switch. |
-| `layer-head`, `layer-busy`, `layer-commit` in the context | Last branch position seen, and marks of an operation in progress. |
+| `layer-head`, `layer-busy`, `layer-commit`, `layer-base`, `layer-ignore` in the context | Last branch position seen, and marks of an operation in progress. |
 | `.git/layers/.lock` | Empty. Held for an instant while `info/exclude` is written, so that two commands do not undo each other. |
 
 `off` removes all of it, except the empty lock.
@@ -35,7 +35,7 @@ There is no state file. What GitLayer needs to remember is in places Git already
 
 Git does not let two worktrees select the same branch. That is why the layer's `HEAD` is detached: `git switch layer/<name>` works while the layer is on.
 
-When a `git layer` command finds pending changes, the context starts pointing at the branch. Git itself then refuses that switch, which would overwrite them. After the commit, `HEAD` is detached again. If the layer is on in several worktrees, only one of them points at the branch, and a commit first detaches the others, so that it never undoes their pending work.
+When a `git layer` command finds pending changes, it marks the branch as being bisected in the context, with Git's own files (`BISECT_LOG` and `BISECT_START`). Git then refuses that switch, which would overwrite the changes. The mark goes away when nothing is pending. `HEAD` points at the branch only during `git layer commit`.
 
 ## Following regular Git
 
@@ -52,6 +52,7 @@ The hook exists only while a layer is on. It uses the hooks that Git reads from 
 | `add` | `diff-files` and `ls-files` choose the paths, and one `git add` receives them all. |
 | `commit`, `diff`, `restore`, `log` | The same Git commands, with the terminal handed to them. |
 | Update with pending edits | `stash push`, `checkout`, `stash apply` and `stash drop`. |
+| Update that fails halfway | The index and `HEAD` from before go back, and `checkout-index -f` restores the files that Git had changed. |
 
 ## Interruption
 
