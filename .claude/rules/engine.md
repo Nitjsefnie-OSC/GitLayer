@@ -22,6 +22,7 @@ Read `docs/how-it-works.md` before a change here. These are promises to the user
 - A hidden file comes back when a branch switch frees its path, or with another `on`.
 - `off` requires a clean layer. Pending changes are never discarded or stored away without saying so.
 - An interrupted `on` or `off` finishes when run again, without losing anything. When adding a step, ask: what is on disk if the process dies right here?
+- The stash belongs to the user, and another terminal may be using it. Find an entry by its commit, never by its position, and check which one left.
 
 ## Code
 
