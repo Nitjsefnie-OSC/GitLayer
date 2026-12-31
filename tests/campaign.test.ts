@@ -372,3 +372,22 @@ test('the suggested commands work in the folder where the user is', () => inRepo
   f.layer(command.split(' '), { cwd: web });
   assert.deepEqual([f.read('CLAUDE.md'), f.read('web/CLAUDE.md')], ['theirs\n', 'edited\n']);
 }));
+
+test('a submodule of the layer stays out of the project', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'a\n' });
+  f.layer(['off', 'ai']);
+  f.git(['switch', 'layer/ai']);
+  f.git(['init', '-q', 'vendor']);
+  f.write('vendor/lib.txt', 'lib\n');
+  f.git(['add', '.'], { cwd: join(f.root, 'vendor') });
+  f.git(['-c', 'user.name=GitLayer Lab', '-c', 'user.email=lab@example.invalid', 'commit', '-m', 'lib'], { cwd: join(f.root, 'vendor') });
+  f.git(['add', 'vendor']);
+  f.git(['commit', '-m', 'vendor']);
+  renameSync(join(f.root, 'vendor'), join(dirname(f.root), 'vendor'));
+  f.git(['switch', 'main']);
+  f.layer(['on', 'ai']);
+  rmSync(join(f.root, 'vendor'), { recursive: true, force: true });
+  renameSync(join(dirname(f.root), 'vendor'), join(f.root, 'vendor'));
+  f.layer(['status']);
+  assert.equal(f.git(['status', '--porcelain']), '');
+}));
