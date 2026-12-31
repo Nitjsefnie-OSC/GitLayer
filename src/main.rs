@@ -79,20 +79,25 @@ fn describe(layer: &LayerStatus) -> String {
 
 /// How to finish an update that changed the same place as the user's edits.
 fn explain_conflict(name: &str, conflicts: &[Conflict]) -> String {
-    let files = list(conflicts.iter().map(|item| &item.path));
-    let deleted = list(conflicts.iter().filter(|item| item.deleted).map(|item| &item.path));
-    let kept = list(conflicts.iter().filter(|item| !item.deleted).map(|item| &item.path));
-    let mut lines = vec![
-        "  The layer was updated, and the update changed the same place as your edits. To finish:".to_owned(),
-        "    1. open each file in conflict and keep what you want (in text files Git marked both versions with <<<<<<< and >>>>>>>)".to_owned(),
-    ];
-    if !deleted.is_empty() {
-        lines.push(format!("       the update deleted {deleted}: delete the file too, or leave it to keep your version"));
+    let some = |wanted: &dyn Fn(&&Conflict) -> bool| list(conflicts.iter().filter(wanted).map(|item| &item.path));
+    let (files, taken) = (some(&|item| !item.taken), some(&|item| item.taken));
+    let (deleted, kept) = (some(&|item| !item.taken && item.deleted), some(&|item| !item.taken && !item.deleted));
+    let mut lines = Vec::new();
+    if !files.is_empty() {
+        lines.push("  The layer was updated, and the update changed the same place as your edits. To finish:".to_owned());
+        lines.push("    1. open each file in conflict and keep what you want (in text files Git marked both versions with <<<<<<< and >>>>>>>)".to_owned());
+        if !deleted.is_empty() {
+            lines.push(format!("       the update deleted {deleted}: delete the file too, or leave it to keep your version"));
+        }
+        lines.push(format!("    2. git layer add {name} {files}"));
+        lines.push(format!("    3. git layer commit {name} -m \"message\""));
     }
-    lines.push(format!("    2. git layer add {name} {files}"));
-    lines.push(format!("    3. git layer commit {name} -m \"message\""));
     if !kept.is_empty() {
         lines.push(format!("  To give up your edits instead: git layer restore {name} --staged --worktree {kept}"));
+    }
+    if !taken.is_empty() {
+        lines.push(format!("  In conflict, but the file on disk is the one of the selected branch: {taken}"));
+        lines.push(format!("  A copy of your edits is in git stash. To keep only the layer's version: git layer restore {name} --staged {taken}"));
     }
     lines.join("\n")
 }
