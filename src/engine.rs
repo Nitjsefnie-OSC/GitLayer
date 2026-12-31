@@ -448,13 +448,16 @@ fn quote(path: &str) -> String {
 }
 
 /// The rules of one file. To Git, the rule of a file also ignores a folder with that name, and what the user puts in it. The
-/// second rule takes that back, for the names that somebody would give to a folder. A submodule is a folder: `folders` is
-/// false for a layer that may have one.
-fn rules_of(path: &str, folders: bool) -> Vec<String> {
+/// second rule takes that back, for the names that somebody would give to a folder. `file` is false for a submodule, which is
+/// a folder of the layer.
+fn rules_of(path: &str, file: bool) -> Vec<String> {
     let rule = rule(path);
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let folder = (folders && !name.contains('.')).then(|| format!("!{rule}/"));
+    let folder = (file && like_a_folder(path)).then(|| format!("!{rule}/"));
     std::iter::once(rule).chain(folder).collect()
+}
+
+fn like_a_folder(path: &str) -> bool {
+    !path.rsplit('/').next().unwrap_or(path).contains('.')
 }
 
 /// A name as a literal rule of `info/exclude`.
@@ -538,6 +541,11 @@ fn read_layers(repo: &Repo, trees: &HashMap<String, Worktree>) -> Result<Vec<Act
     .collect()
 }
 
+/// Belongs to the current folder, not to another worktree of the user.
+fn is_here(repo: &Repo, stub: &Stub) -> bool {
+    place(&stub.base) == place(&join(&repo.git_dir, "layers"))
+}
+
 fn is_there(stub: &Stub) -> Result<bool> {
     exists(&join(&stub.path, ".git"))
 }
@@ -551,7 +559,7 @@ fn read_layer(repo: &Repo, trees: &HashMap<String, Worktree>, stub: &Stub) -> Re
         stub: stub.path.clone(),
         admin,
         head: entry.head.clone(),
-        here: place(&stub.base) == place(&join(&repo.git_dir, "layers")),
+        here: is_here(repo, stub),
         files: Files::default(),
         index: None,
     };
@@ -597,8 +605,15 @@ fn is_committing(layer: &ActiveLayer) -> Result<bool> {
 fn read_again(repo: &Repo, stubs: &[Stub]) -> Option<Vec<ActiveLayer>> {
     let read = |stub: &Stub| -> Result<Option<ActiveLayer>> {
         let Some(admin) = context_of(&stub.path)? else { return Ok(None) };
-        let mut layer =
-            ActiveLayer { name: stub.name.clone(), stub: stub.path.clone(), admin, head: String::new(), here: false, files: Files::default(), index: None };
+        let mut layer = ActiveLayer {
+            name: stub.name.clone(),
+            stub: stub.path.clone(),
+            admin,
+            head: String::new(),
+            here: is_here(repo, stub),
+            files: Files::default(),
+            index: None,
+        };
         match read_files(repo, &layer) {
             Ok(files) => layer.files = files,
             // Turned off while this was reading.
@@ -975,8 +990,11 @@ impl GitLayer {
         for layer in layers {
             // Somebody else is working on it, or died. Its rules are written before its files: the ones it needs are there.
             let unfinished = is_busy(layer)? && !self.started.contains(&join(&layer.admin, "layer-busy"));
-            let folders = !layer.files.owned().any(|path| path == ".gitmodules");
-            rules.extend(layer.files.owned().flat_map(|path| rules_of(path, folders)).filter(|rule| !unfinished || written.contains(rule)));
+            let submodules = layer.files.owned().any(|path| path == ".gitmodules");
+            for path in layer.files.owned() {
+                let folder = submodules || (like_a_folder(path) && layer.here && exists(&join(&self.on_disk(path), ".git"))?);
+                rules.extend(rules_of(path, !folder).into_iter().filter(|rule| !unfinished || written.contains(rule)));
+            }
         }
         Ok(rules)
     }
