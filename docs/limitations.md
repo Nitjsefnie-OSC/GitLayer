@@ -17,6 +17,7 @@ To regular Git, the files of a layer are ignored files, and **Git overwrites or 
 It can also happen to files that are not the layer's:
 
 - **In another worktree of the same repository.** The ignore rules are shared by all of them. A file of yours with a path that a layer has here is ignored there too, and Git does not warn before replacing it or deleting that worktree.
+- **What you put in a folder that has the place of a layer file**, when the name of that file has a dot, such as `conf.d`: Git ignores the folder too.
 - **An ignored file inside a folder of the layer**, such as `conf/mine.local`, when you switch to a branch where `conf` is a file. Git does it with any folder where everything is ignored.
 
 ## Good to know
@@ -33,7 +34,7 @@ It can also happen to files that are not the layer's:
 - With more than 1,000 layer files, `core.untrackedCache=true` is written to the repository's configuration and stays there.
 - The paths of `git layer add` are literal, without globs. Those of `git layer restore` and `commit` are Git's: `"[c].md"` also means `c.md`, and `":(literal)[c].md"` means only that file.
 - A file in a submodule belongs to that repository: use `git layer` inside its folder.
-- During `git layer commit`, the project's commit hooks see only the files of the layer, not the new files of the project.
+- During `git layer commit`, the project's commit hooks see only the files of the layer, and the ones that a `!` rule in a `.gitignore` shows: a hook with `git add -A` puts those in the layer. `git clean` is refused there, because it would delete the project.
 - On Windows, a folder with accents renamed only in capitals, such as `ação` to `AÇÃO`, stops being ignored until the next `git layer add`.
 - Windows refuses paths over 260 characters unless `core.longpaths` is `true`.
 - Do not edit the block between `# >>> gitlayer` and `# <<< gitlayer` in `.git/info/exclude`: rules of yours inside it are removed.

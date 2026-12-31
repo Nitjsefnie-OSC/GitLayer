@@ -164,11 +164,8 @@ enum Step {
     Done,
     /// Nothing was touched.
     Refused(String),
-    /// The layer is at the commit where it was. `hidden`: some file could not come back.
-    Failed {
-        message: String,
-        hidden: bool,
-    },
+    /// The layer is at the commit where it was.
+    Failed(String),
 }
 
 /// Folder of a layer's context, and the layer it belongs to.
@@ -1490,7 +1487,7 @@ impl GitLayer {
         if !readable.ok() {
             return fail(format!("{}\nLayer {name} has new commits that cannot be used on this computer. Nothing was changed.", readable.err));
         }
-        if let Step::Failed { message, .. } = step {
+        if let Step::Failed(message) = step {
             return fail(message);
         }
         let changes = self.changes(at)?;
@@ -1547,21 +1544,20 @@ impl GitLayer {
             // Git refuses before touching anything.
             return Ok(Step::Refused(error));
         } else if exists(&self.state_file(at, "index.lock"))? {
-            return Ok(Step::Failed { message: error, hidden: false });
+            return Ok(Step::Failed(error));
         }
         files::replace(&index, &index_before)?;
         self.repo.git(["update-ref", "--no-deref", "HEAD", &old]).layer(&self.layers[at]).run()?;
         self.layers[at].head = old;
         self.layers[at].files = read_files(&self.repo, &self.layers[at])?;
-        let hidden = !self.undo_partial(at, tip)?.is_empty();
+        self.undo_partial(at, tip)?;
         self.sync_exclude()?;
-        Ok(Step::Failed { message: format!("{error}\nLayer {name} was not updated. When that is solved, run git layer on {name} again."), hidden })
+        Ok(Step::Failed(format!("{error}\nLayer {name} was not updated. When that is solved, run git layer on {name} again.")))
     }
 
     /// An update that stopped halfway left files deleted, or already with the new content. Git does not start over an edit, so
     /// what the user had in them is in the stash. Taken for edits, they would end in a conflict that nobody made.
-    /// Answers with the files that could not come back. They stay hidden, and another `on` tries again.
-    fn undo_partial(&mut self, at: usize, tip: &str) -> Result<Vec<String>> {
+    fn undo_partial(&mut self, at: usize, tip: &str) -> Result<()> {
         let layer = &self.layers[at];
         let (updated, changes) =
             both(|| self.repo.git(["diff-tree", "-r", "--name-status", "--no-renames", "-z", &layer.head, tip]).layer(layer).run(), || self.changes(at));
@@ -1574,7 +1570,7 @@ impl GitLayer {
         let added: Vec<String> = updated.iter().filter(|(file, status)| **status == "A" && !mine.conflicts(file)).map(|(file, _)| (*file).to_owned()).collect();
         let added = self.present(&added)?;
         if touched.is_empty() && added.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let different = self.on_a_copy(at, false, |core| {
             let layer = &core.layers[at];
@@ -1600,17 +1596,17 @@ impl GitLayer {
             !blocked.conflicts(file) && (new || gone.contains(file))
         });
         if touched.is_empty() || self.repo.git(["checkout-index", "-f", "-z", "--stdin"]).layer(&self.layers[at]).input(joined(&touched)).attempt()?.ok() {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        // The same filter can fail for the old content too. What is left on disk is in the new commit.
+        // The same filter can fail for the old content too. These files stay hidden, and another `on` brings them back. What is
+        // left of them on disk is in the new commit.
         let left: HashSet<String> = self.changes(at)?.modified.into_iter().map(|item| item.path).collect();
         touched.retain(|file| left.contains(file));
         for file in &touched {
             files::remove(&self.on_disk(file))?;
         }
         self.hide(at, &touched)?;
-        self.sync_exclude()?;
-        Ok(touched)
+        self.sync_exclude()
     }
 
     /// Files that the update from this commit should have changed or deleted, and are still as they were.
@@ -1721,17 +1717,15 @@ impl GitLayer {
                 }
                 None
             }
-            Ok(Step::Refused(message)) => Some((message, false)),
-            Ok(Step::Failed { message, hidden }) => Some((message, !hidden)),
+            Ok(Step::Refused(message) | Step::Failed(message)) => Some(message),
             Err(Error(message)) => return waiting(&message),
         };
-        let Some((message, whole)) = failure else {
+        let Some(message) = failure else {
             let at = self.require_active(&name, true)?;
             return Ok(self.put_back(at, edits)?.or(staged));
         };
         // The layer is as it was, and the edits go back with what was staged.
         if let Some(edits) = edits
-            && whole
             && self.same_project(&name).is_ok()
             && !self.in_the_way(at, &edits)?
             && self.repo.git(["stash", "apply", "-q", "--index", &edits]).layer(&self.layers[at]).attempt()?.ok()
@@ -1847,10 +1841,11 @@ impl GitLayer {
         if !held.conflicts.is_empty() {
             return Ok(true);
         }
-        let visible: HashSet<&String> = held.visible.iter().collect();
+        let (visible, hidden): (HashSet<&String>, HashSet<&String>) = (held.visible.iter().collect(), held.hidden.iter().collect());
         let edited = self.repo.git(["diff", "--name-only", "--no-renames", "-z", &format!("{edits}^1"), edits]).run()?.list();
         for file in &edited {
-            if !visible.contains(file) && exists(&self.on_disk(file))? {
+            // Of a hidden file, only the index would get the edit.
+            if hidden.contains(file) || (!visible.contains(file) && exists(&self.on_disk(file))?) {
                 return Ok(true);
             }
         }
