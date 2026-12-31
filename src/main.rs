@@ -277,6 +277,9 @@ fn turn_on(core: &mut GitLayer, name: Option<&str>) -> Result<i32> {
     if let Some(entry) = &done.waiting {
         warn(&explain_waiting(name, entry));
     }
+    if !done.unwatched.is_empty() {
+        warn(&format!("git-layer: {}\nLayer {name} will not follow branch switches until this is solved. Then run git layer on {name} again.", done.unwatched));
+    }
     if !done.conflicts.is_empty() {
         let files = list(done.conflicts.iter().map(|item| &item.path));
         let copy = done.saved.map(|entry| format!("\n  A copy of your edits is in {entry} (git stash show -p \"{entry}\").")).unwrap_or_default();

@@ -23,6 +23,8 @@ pub struct OnResult {
     pub saved: Option<String>,
     /// Edits that could not be put back and are only there; another `on` tries again.
     pub waiting: Option<String>,
+    /// Why Git could not write the hook that follows branch switches.
+    pub unwatched: String,
 }
 
 pub struct AddResult {
@@ -189,6 +191,8 @@ pub struct GitLayer {
     started: Vec<String>,
     /// `info/exclude` as this command last read or wrote it.
     exclude: Vec<u8>,
+    /// Why Git could not write the hook.
+    unwatched: String,
 }
 
 /// The first files, for a message.
@@ -746,6 +750,7 @@ impl GitLayer {
             events,
             stashed,
             putting: false,
+            unwatched: String::new(),
             elsewhere,
             project,
             reports: Vec::new(),
@@ -1003,7 +1008,7 @@ impl GitLayer {
     }
 
     /// The hook lives in the repository's configuration only while there is an active layer, in any worktree.
-    fn watch_switches(&self) -> Result<()> {
+    fn watch_switches(&mut self) -> Result<()> {
         if self.repo.read_only {
             return Ok(());
         }
@@ -1034,9 +1039,18 @@ impl GitLayer {
         if present && has(&command.replace('\\', "\\\\").replace('"', "\\\"")) && has("event = post-checkout") {
             return Ok(());
         }
-        // Another command may have the configuration locked. The layer works without the hook, and the next activation tries again.
-        self.repo.git(["config", "--local", &format!("{HOOK}.command"), &command]).attempt()?;
-        self.repo.git(["config", "--local", &format!("{HOOK}.event"), "post-checkout"]).attempt()?;
+        // Another command may have the configuration locked for an instant. The layer works without the hook, and the next
+        // activation tries again.
+        for _ in 0..5 {
+            let written = self.repo.git(["config", "--local", &format!("{HOOK}.command"), &command]).attempt()?;
+            let written = if written.ok() { self.repo.git(["config", "--local", &format!("{HOOK}.event"), "post-checkout"]).attempt()? } else { written };
+            if written.ok() {
+                self.unwatched.clear();
+                break;
+            }
+            self.unwatched = written.err;
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         Ok(())
     }
 
@@ -1193,6 +1207,7 @@ impl GitLayer {
             conflicts: self.conflicts(at),
             saved: position(&|entry: &StashEntry| Some(entry.commit.as_str()) == copy),
             waiting: position(&|entry: &StashEntry| self.is_aside(entry, &layer.name)),
+            unwatched: self.unwatched.clone(),
         })
     }
 
@@ -1641,11 +1656,26 @@ impl GitLayer {
         }
         let push = self.repo.git(["stash", "push", "-q", "-m", &self.aside_name(&name)]).layer(&self.layers[at]).attempt()?;
         if !push.ok() {
-            // Git may have failed after putting the edits aside; then the marker stays, and another `on` gives them back.
+            // Git may have failed after putting the edits aside. When it took nothing off the disk, the entry is one too many.
+            let untouched = match self.aside(&name)? {
+                Some(edits) => self.still_there(at, &edits)? && self.drop_stash(&edits).is_ok(),
+                None => false,
+            };
+            // Otherwise the marker stays, and another `on` gives them back.
             if self.aside(&name)?.is_none() {
                 self.finish(at)?;
             }
-            return fail(if push.err.is_empty() { format!("The update of {name} was interrupted; run git layer on {name} again.") } else { push.err });
+            if push.err.is_empty() {
+                return fail(format!("The update of {name} was interrupted; run git layer on {name} again."));
+            }
+            let next = if untouched {
+                format!(
+                    "\nLayer {name} was not updated, and your edits are still in the files. Close the program that has them open and run git layer on {name} again."
+                )
+            } else {
+                String::new()
+            };
+            return fail(format!("{}{next}", push.err));
         }
         let edits = self.aside(&name)?;
         let staged = match &edits {
@@ -1657,6 +1687,17 @@ impl GitLayer {
         }
         let at = self.require_active(&name, true)?;
         Ok(self.put_back(at, edits)?.or(staged))
+    }
+
+    /// Whether the layer's files and index are still as this entry of the stash has them.
+    fn still_there(&self, at: usize, edits: &str) -> Result<bool> {
+        let now = self.repo.git(["stash", "create"]).layer(&self.layers[at]).attempt()?;
+        if !now.ok() || now.line().is_empty() {
+            return Ok(false);
+        }
+        // The first tree is the one of the files, and the second the one of the index.
+        let trees = |entry: &str| self.repo.git(["rev-parse", &format!("{entry}^{{tree}}"), &format!("{entry}^2^{{tree}}")]).run();
+        Ok(trees(&now.line())?.bytes == trees(edits)?.bytes)
     }
 
     /// Entries of the stash, the most recent first. The position is not asked for: %gd depends on the user's date format.
