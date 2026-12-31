@@ -359,8 +359,9 @@ fn run() -> Result<i32> {
             }
             let result = core.add(name, &rest, force)?;
             say(&format!("{shown}: {} updated, {} new files staged", result.updated, result.added));
-            if result.updated + result.added == 0 && !rest.is_empty() && !force {
-                say(&format!("  Nothing to add there. For files that the project ignores: git layer add -f {shown} <paths>"));
+            if !result.empty.is_empty() && !force {
+                let folders = list(&result.empty);
+                say(&format!("  Nothing to add in {folders}. For files that the project ignores: git layer add -f {shown} {folders}"));
             }
             if !result.skipped.is_empty() {
                 warn(&result.skipped);

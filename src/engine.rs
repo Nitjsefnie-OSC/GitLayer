@@ -30,6 +30,8 @@ pub struct AddResult {
     pub added: usize,
     /// What Git complained about while it looked for new files.
     pub skipped: String,
+    /// Requested folders where the layer has nothing and there was nothing to add.
+    pub empty: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -1926,11 +1928,14 @@ impl GitLayer {
             .filter(|file| !file.ends_with('/') && !self.main.conflicts(file) && !others.conflicts(file) && !mine.conflicts(file))
             .collect();
         let selected = [own.as_slice(), free.as_slice()].concat();
+        let mut empty = Vec::new();
         for (scope, item) in scopes.iter().zip(wanted) {
-            self.explain(at, item, scope, &selected, &others)?;
+            if !self.explain(at, item, scope, &selected, &others)? {
+                empty.push(item.clone());
+            }
         }
         if selected.is_empty() {
-            return Ok(AddResult { updated: 0, added: 0, skipped });
+            return Ok(AddResult { updated: 0, added: 0, skipped, empty });
         }
         for folder in files::all_folders(&free) {
             if look(&self.on_disk(folder))?.is_some_and(|found| found.is_symlink()) {
@@ -1956,7 +1961,7 @@ impl GitLayer {
         if !staged?.ok() {
             self.reserve(at, true)?;
         }
-        Ok(AddResult { updated: own.len(), added: free.len(), skipped })
+        Ok(AddResult { updated: own.len(), added: free.len(), skipped, empty })
     }
 
     /// The file on disk of such a conflict is the branch's, and the layer must not take it.
@@ -1976,8 +1981,9 @@ impl GitLayer {
         if self.branch.is_empty() { "the current commit".to_owned() } else { format!("branch {}", self.branch) }
     }
 
-    /// As in Git, a requested path that cannot be added is an error, and nothing is staged.
-    fn explain(&self, at: usize, given: &str, scope: &str, selected: &[String], others: &PathSet) -> Result<()> {
+    /// As in Git, a requested path that cannot be added is an error, and nothing is staged. A folder can have nothing: the
+    /// answer is whether something of the layer is there.
+    fn explain(&self, at: usize, given: &str, scope: &str, selected: &[String], others: &PathSet) -> Result<bool> {
         let folder = fold(scope).into_owned();
         let inside = |file: &String| {
             let file = fold(file);
@@ -1985,7 +1991,7 @@ impl GitLayer {
         };
         let layer = &self.layers[at];
         if selected.iter().any(inside) || layer.files.owned().filter(|file| !self.main.conflicts(file)).any(inside) {
-            return Ok(());
+            return Ok(true);
         }
         let Some(found) = look(&self.on_disk(scope))? else { return fail(format!("Path '{given}' does not exist.")) };
         let mut place = if found.is_dir() { scope } else { scope.rsplit_once('/').map_or("", |(folder, _)| folder) };
@@ -1996,7 +2002,7 @@ impl GitLayer {
             place = place.rsplit_once('/').map_or("", |(folder, _)| folder);
         }
         if found.is_dir() {
-            return Ok(());
+            return Ok(false);
         }
         if self.main.conflicts(scope) {
             return fail(format!("'{given}' belongs to {}. To move it, use git rm --cached and commit that first.", self.selected()));
