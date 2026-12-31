@@ -151,7 +151,9 @@ test('an interrupted on or off can be run again until it finishes', () => inRepo
   interrupt();
   f.write('a.md', 'edited\n');
   assert.match(f.layer(['off', 'ai'], { ok: false }).stderr, /a\.md.*git layer on ai/);
+  assert.match(readFileSync(join(admin, 'layer-busy'), 'utf8'), /^0+\n/, 'the refused command does not leave its number, which Windows may give to another program');
   assert.match(f.layer(['restore', 'ai', '.'], { ok: false }).stderr, /interrupted/);
+  writeFileSync(join(admin, 'index.lock'), '');
   f.layer(['on', 'ai']);
   assert.equal(f.read('a.md'), 'edited\n');
   assert.deepEqual(state(f, 'ai').hidden, [{ path: 'a.md', by: 'untracked file' }]);
@@ -277,6 +279,18 @@ test('a project opened through a link, or by another name, works the same', () =
     assert.equal(refused.status, 1);
     assert.match(refused.stderr, /outside the repository/);
   }
+  // From a subfolder of the link, paths and "." mean that subfolder, never the whole project.
+  f.write('one.md', 'root\n');
+  f.layer(['add', 'ai', 'one.md'], { cwd: link });
+  f.layer(['commit', 'ai', '-m', 'same name in the root'], { cwd: link });
+  const edit = (): void => { f.write('one.md', 'root edited\n'); f.write('ai/one.md', 'one edited\n'); };
+  edit();
+  f.layer(['restore', 'ai', '.'], { cwd: join(link, 'ai') });
+  assert.deepEqual([f.read('one.md'), f.read('ai/one.md')], ['root edited\n', 'one\n']);
+  edit();
+  f.layer(['add', 'ai', 'one.md'], { cwd: join(link, 'ai') });
+  assert.deepEqual([paths(state(f, 'ai').staged), paths(state(f, 'ai').modified)], [['ai/one.md'], ['one.md']]);
+  f.layer(['restore', 'ai', '--staged', '--worktree', '.'], { cwd: link });
   f.layer(['off', 'ai'], { cwd: link });
   assert.equal(existsSync(join(f.root, 'ai')), false);
   assert.equal(f.git(['status', '--porcelain'], { cwd: link }), '');
