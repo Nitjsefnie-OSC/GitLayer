@@ -3,25 +3,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { fixture, gitExe, inRepo, paths, seed, state, type Fixture } from './helpers.ts';
+import { branch, elsewhere, fixture, gitExe, inRepo, paths, rules, seed, state, stopAt, type Fixture } from './helpers.ts';
 
-/** A branch with its own version of these files; the selected branch does not change. */
-function branch(f: Fixture, name: string, files: Record<string, string>): void {
-  f.git(['switch', '-c', name]);
-  for (const [path, text] of Object.entries(files)) f.write(path, text);
-  f.git(['add', '.']);
-  f.git(['commit', '-m', name]);
-  f.git(['switch', 'main']);
-}
-/** Commits to a layer from another worktree, as another person would. */
-function elsewhere(f: Fixture, name: string, files: Record<string, string>): void {
-  const tree = join(dirname(f.root), `other-${name}`);
-  f.git(['worktree', 'add', tree, `layer/${name}`]);
-  for (const [path, text] of Object.entries(files)) writeFileSync(join(tree, path), text);
-  f.git(['add', '.'], { cwd: tree });
-  f.git(['commit', '-m', 'from elsewhere'], { cwd: tree });
-  f.git(['worktree', 'remove', tree]);
-}
 /** Something of the user (`mine`) is where the layer has a file (`theirs`): `place` is the path they both need. */
 function inThePlace(f: Fixture, place: string, theirs: string, mine: string): void {
   seed(f, 'ai', { [theirs]: 'layer\n', 'keep.txt': 'one\n' });
@@ -46,19 +29,6 @@ function inThePlace(f: Fixture, place: string, theirs: string, mine: string): vo
   f.layer(['on', 'ai']);
   assert.deepEqual([f.read(theirs), f.read('keep.txt')], ['layer\n', 'three\n']);
 }
-/** Runs a command that dies when it is about to call this command of Git. */
-function stopAt(f: Fixture, place: string, args: string[]): void {
-  const windows = process.platform === 'win32';
-  const script = join(dirname(f.root), 'home', windows ? 'stop.cmd' : 'stop.sh');
-  writeFileSync(script, windows
-    ? `@echo off\r\necho %* | findstr /C:"${place}" >nul && exit /b 1\r\n"${gitExe}" %*\r\n`
-    : `#!/bin/sh\ncase "$*" in *"${place}"*) exit 1;; esac\nexec "${gitExe}" "$@"\n`, { mode: 0o755 });
-  f.env.GIT_LAYER_GIT = script;
-  const { status, stderr } = f.layer(args, { ok: false });
-  f.env.GIT_LAYER_GIT = gitExe;
-  assert.equal(status, 1, `${args.join(' ')} should have stopped at ${place}: ${stderr}`);
-}
-const rules = (f: Fixture): string[] => readFileSync(join(f.root, '.git/info/exclude'), 'utf8').split('\n').filter(line => line.startsWith('/'));
 
 test('restore never writes over the file that is in the place of a hidden one', () => inRepo(f => {
   branch(f, 'other', { 'notes.md': 'other\n' });
@@ -273,10 +243,10 @@ test('the layer does not take the file of the branch in the place of one it dele
   f.layer(['add', 'ai', '.']);
   assert.deepEqual(state(f, 'ai').staged, [{ status: 'D', path: 'notes.md' }]);
   assert.match(f.layer(['add', 'ai', 'notes.md'], { ok: false }).stderr, /belongs to branch other/);
-  for (const args of [['notes.md'], ['--', '.'], ['*.md'], ['--pathspec-from-file=list']]) {
+  for (const args of [['notes.md'], ['--', '.'], ['*.md'], ['--pathspec-from-file=list'], ['--pathspec-fr=list'], [':!a.md']]) {
     assert.match(f.layer(['commit', 'ai', '-m', 'message', ...args], { ok: false }).stderr, /The layer deleted 'notes\.md', and the file on disk now is not the layer's/, args.join(' '));
   }
-  f.layer(['commit', 'ai', '-m', 'without notes.md']);
+  f.layer(['commit', 'ai', '-m', 'notes.md']);
   assert.deepEqual(f.files('layer/ai'), ['a.md']);
   assert.equal(f.read('notes.md'), 'edited in other\n');
 }));

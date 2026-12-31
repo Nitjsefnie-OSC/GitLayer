@@ -159,3 +159,33 @@ export function seed(f: Fixture, name: string, files: Record<string, string>): v
   f.layer(['add', name, ...Object.keys(files)]);
   f.layer(['commit', name, '-m', `Initial ${name} files`]);
 }
+/** A branch with its own version of these files; the selected branch does not change. */
+export function branch(f: Fixture, name: string, files: Record<string, string>): void {
+  f.git(['switch', '-c', name]);
+  for (const [path, text] of Object.entries(files)) f.write(path, text);
+  f.git(['add', '.']);
+  f.git(['commit', '-m', name]);
+  f.git(['switch', 'main']);
+}
+/** Commits to a layer from another worktree, as another person would. */
+export function elsewhere(f: Fixture, name: string, files: Record<string, string>): void {
+  const tree = join(dirname(f.root), `other-${name}`);
+  f.git(['worktree', 'add', tree, `layer/${name}`]);
+  for (const [path, text] of Object.entries(files)) writeFileSync(join(tree, path), text);
+  f.git(['add', '.'], { cwd: tree });
+  f.git(['commit', '-m', 'from elsewhere'], { cwd: tree });
+  f.git(['worktree', 'remove', tree]);
+}
+/** Runs a command that dies when it is about to call this command of Git. */
+export function stopAt(f: Fixture, place: string, args: string[]): void {
+  const windows = process.platform === 'win32';
+  const script = join(dirname(f.root), 'home', windows ? 'stop.cmd' : 'stop.sh');
+  writeFileSync(script, windows
+    ? `@echo off\r\necho %* | findstr /C:"${place}" >nul && exit /b 1\r\n"${gitExe}" %*\r\n`
+    : `#!/bin/sh\ncase "$*" in *"${place}"*) exit 1;; esac\nexec "${gitExe}" "$@"\n`, { mode: 0o755 });
+  f.env.GIT_LAYER_GIT = script;
+  const { status, stderr } = f.layer(args, { ok: false });
+  f.env.GIT_LAYER_GIT = gitExe;
+  assert.equal(status, 1, `${args.join(' ')} should have stopped at ${place}: ${stderr}`);
+}
+export const rules = (f: Fixture): string[] => readFileSync(join(f.root, '.git/info/exclude'), 'utf8').split('\n').filter(line => line.startsWith('/'));
