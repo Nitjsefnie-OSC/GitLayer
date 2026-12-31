@@ -1143,6 +1143,7 @@ impl GitLayer {
                 if self.updating(at)? {
                     self.begin(at, "update")?;
                     self.give_way(at)?;
+                    self.undo_partial(at)?;
                 } else {
                     self.materialize(at)?;
                 }
@@ -1478,6 +1479,12 @@ impl GitLayer {
                 return fail(format!("{}\nLayer {name} has new commits that cannot be used on this computer. Nothing was changed.", readable.err));
             }
         }
+        // With 1 Git refuses before touching anything. Any other failure, such as the one of a filter, is halfway.
+        if moved.code != 1 && !exists(&self.state_file(at, "index.lock"))? {
+            self.begin(at, "update")?;
+            let next = if stashed { String::new() } else { format!("\nThe update of {name} did not finish; run git layer on {name} again.") };
+            return fail(format!("{}{next}", explained(&moved.err)));
+        }
         let changes = self.changes(at)?;
         let obstacles = self.obstacles(&changes)?;
         let modified: HashSet<&String> = changes.modified.iter().map(|item| &item.path).collect();
@@ -1508,6 +1515,41 @@ impl GitLayer {
         self.take_out(at, "on")?;
         self.activate(&name)?;
         Ok(None)
+    }
+
+    /// An update that died halfway left files deleted, or already with the new content. Git does not start over an edit, so
+    /// what the user had in them is in the stash. Taken for edits, they would end in a conflict that nobody made.
+    fn undo_partial(&mut self, at: usize) -> Result<()> {
+        let layer = &self.layers[at];
+        let Some(tip) = self.tips.get(&layer.name).filter(|tip| **tip != layer.head).cloned() else { return Ok(()) };
+        let (updated, changes) =
+            both(|| self.repo.git(["diff-tree", "-r", "--name-status", "--no-renames", "-z", &layer.head, &tip]).layer(layer).run(), || self.changes(at));
+        let updated = updated?.list();
+        // <status> <path>, each with its own end.
+        let updated: HashMap<&str, &str> = updated.chunks_exact(2).map(|pair| (pair[1].as_str(), pair[0].as_str())).collect();
+        let touched: Vec<String> = changes?.modified.into_iter().map(|item| item.path).filter(|file| updated.contains_key(file.as_str())).collect();
+        if touched.is_empty() {
+            return Ok(());
+        }
+        let different = self.on_a_copy(at, false, |core| {
+            let layer = &core.layers[at];
+            core.repo.git(["read-tree", &tip]).layer(layer).run()?;
+            Ok(core.repo.git(["ls-files", "-m", "-z"]).layer(layer).run()?.list())
+        })?;
+        let different: HashSet<String> = different.into_iter().collect();
+        let blocked = PathSet::new(&blocked_folders(&self.repo, &touched)?);
+        let mut partial = Vec::new();
+        for file in touched {
+            // Any other content was written by the user after that.
+            let new = updated.get(file.as_str()) != Some(&"D") && !different.contains(&file);
+            if !blocked.conflicts(&file) && (new || !exists(&self.on_disk(&file))?) {
+                partial.push(file);
+            }
+        }
+        if !partial.is_empty() {
+            self.repo.git(["checkout-index", "-f", "-z", "--stdin"]).layer(&self.layers[at]).input(joined(&partial)).run()?;
+        }
+        Ok(())
     }
 
     /// Files that the update from this commit should have changed or deleted, and are still as they were.
@@ -1946,6 +1988,13 @@ impl GitLayer {
             return Ok(());
         }
         let Some(found) = look(&self.on_disk(scope))? else { return fail(format!("Path '{given}' does not exist.")) };
+        let mut place = if found.is_dir() { scope } else { scope.rsplit_once('/').map_or("", |(folder, _)| folder) };
+        while !place.is_empty() {
+            if exists(&join(&self.on_disk(place), ".git"))? {
+                return fail(format!("'{given}' is in another repository, {place}. Use git layer inside that folder."));
+            }
+            place = place.rsplit_once('/').map_or("", |(folder, _)| folder);
+        }
         if found.is_dir() {
             return Ok(());
         }
