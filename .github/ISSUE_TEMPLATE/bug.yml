@@ -1,0 +1,37 @@
+name: Something went wrong
+description: A file was lost or changed, a command failed, or a message was confusing.
+labels: [bug]
+body:
+  - type: dropdown
+    id: file
+    attributes:
+      label: Was a file lost or changed?
+      options:
+        - "No"
+        - Yes, and I got it back
+        - Yes, and I could not get it back
+        - I am not sure
+    validations:
+      required: true
+  - type: textarea
+    id: commands
+    attributes:
+      label: Commands
+      description: What you ran, in order, with the messages. Remove anything private.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: System, `git --version` and `node --version`.
+      placeholder: Windows 11, Git 2.56.1, Node.js 22.18
+    validations:
+      required: true

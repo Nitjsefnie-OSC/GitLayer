@@ -1,0 +1,30 @@
+# Security fixes come right away. Ordinary updates come once a month, in one pull request for each group,
+# and only a week after they were released.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      development:
+        patterns: ["*"]
+    ignore:
+      # Follows the oldest Node.js that GitLayer accepts.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
+    commit-message:
+      prefix: chore
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: chore
