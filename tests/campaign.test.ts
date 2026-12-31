@@ -233,3 +233,40 @@ test('a command given for another repository does not act on this one', () => in
   f.git([`--git-dir=${join(f.root, '.git')}`, `--work-tree=${f.root}`, 'layer', 'off', 'ai']);
   assert.deepEqual(rules(f), []);
 }));
+
+for (const [edited, merged] of [['a.md', 'mine\n2\n3\n4\nfive\n'], ['z.md', '1\n2\n3\n4\nfive\n']] as const) {
+  test(`an update that a filter stops halfway does not become an edit of the user, who changed ${edited}`, () => inRepo(f => {
+    const smudge = (command: string): void => void f.git(['config', 'filter.up.smudge', command]);
+    f.git(['config', 'filter.up.clean', 'tr a-z A-Z']);
+    f.git(['config', 'filter.up.required', 'true']);
+    smudge('tr A-Z a-z');
+    writeFileSync(join(f.root, '.git/info/attributes'), '*.sec filter=up\n');
+    seed(f, 'ai', { 'a.md': '1\n2\n3\n4\n5\n', 'k.sec': 'one\n', 'z.md': '1\n' });
+    pull(f, { 'a.md': '1\n2\n3\n4\nfive\n', 'k.sec': 'two\n', 'new.md': 'new\n' });
+    f.write(edited, f.read(edited).replace('1', 'mine'));
+    smudge('false');
+    const failed = f.layer(['on', 'ai'], { ok: false });
+    assert.match(failed.stderr, /smudge filter up failed[^]*run git layer on ai again/);
+    smudge('tr A-Z a-z');
+    f.layer(['on', 'ai']);
+    assert.deepEqual(['a.md', 'k.sec', 'new.md'].map(path => f.read(path)), [merged, 'two\n', 'new\n']);
+    assert.equal(f.read('z.md'), edited === 'z.md' ? 'mine\n' : '1\n');
+    assert.equal(f.git(['stash', 'list']), '');
+    assert.deepEqual(paths(state(f, 'ai').modified), [edited]);
+  }));
+}
+
+test('a file inside a submodule is not taken for one of the project', () => inRepo(f => {
+  const inside = join(f.root, 'sub');
+  f.git(['init', '-q', 'sub']);
+  writeFileSync(join(inside, 'a.txt'), 'a\n');
+  f.git(['add', '.'], { cwd: inside });
+  f.git(['commit', '-m', 'sub'], { cwd: inside });
+  f.git(['add', 'sub']);
+  f.git(['commit', '-m', 'submodule']);
+  seed(f, 'ai', { 'a.md': 'a\n' });
+  writeFileSync(join(inside, 'new.md'), 'new\n');
+  for (const path of ['sub', 'sub/new.md']) {
+    assert.match(f.layer(['add', 'ai', path], { ok: false }).stderr, /is in another repository, sub\. Use git layer inside that folder/);
+  }
+}));
