@@ -282,40 +282,64 @@ fn finish<T>(thread: thread::ScopedJoinHandle<'_, T>) -> T {
     thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-/// Whether a process is alive. When the system does not let it be seen, it exists. Zero is nobody.
+/// This process, as the marks of an operation name it: the number and, on Windows, the moment when it started. Windows soon
+/// gives the number of a process that ended to another one.
+pub fn myself() -> String {
+    let id = std::process::id();
+    format!("{id} {}", started(id).unwrap_or(0))
+}
+
+/// Whether the process that wrote this name is alive.
+pub fn running(name: &str) -> bool {
+    let mut numbers = name.split(' ').map(|number| number.parse::<u64>().unwrap_or(0));
+    let (id, start) = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
+    // When one side does not know the moment, the number decides.
+    u32::try_from(id).ok().and_then(started).is_some_and(|now| now == start || now == 0 || start == 0)
+}
+
+/// When a process that is alive started. Zero when the system does not say: it exists, and cannot be seen.
 #[cfg(windows)]
-pub fn running(pid: u32) -> bool {
+fn started(id: u32) -> Option<u64> {
     use std::ffi::c_void;
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn OpenProcess(access: u32, inherit: i32, id: u32) -> *mut c_void;
         fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn GetProcessTimes(handle: *mut c_void, start: *mut u64, end: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
     const SYNCHRONIZE: u32 = 0x0010_0000;
+    const QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const WAIT_TIMEOUT: u32 = 258;
     const ERROR_ACCESS_DENIED: i32 = 5;
-    // SAFETY: plain values go in, and the handle is used only when it is valid and closed once.
+    if id == 0 {
+        return None;
+    }
+    let (mut start, mut end, mut kernel, mut user) = (0, 0, 0, 0);
+    // SAFETY: plain values go in, the times go to variables that live until the end, and the handle is used only when it is
+    // valid and closed once.
     unsafe {
-        let handle = if pid == 0 { return false } else { OpenProcess(SYNCHRONIZE, 0, pid) };
+        let handle = OpenProcess(SYNCHRONIZE | QUERY_LIMITED_INFORMATION, 0, id);
         if handle.is_null() {
-            return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+            return (std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED)).then_some(0);
         }
         let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        let known = GetProcessTimes(handle, &raw mut start, &raw mut end, &raw mut kernel, &raw mut user) != 0;
         CloseHandle(handle);
-        alive
+        alive.then_some(if known { start } else { 0 })
     }
 }
 
-/// Whether a process is alive. When the system does not let it be seen, it exists. Zero is nobody.
+/// Whether a process is alive. Other systems take long to use a number again, so they do not say when it started.
 #[cfg(unix)]
-pub fn running(pid: u32) -> bool {
+fn started(id: u32) -> Option<u64> {
     unsafe extern "C" {
-        fn kill(pid: i32, signal: i32) -> i32;
+        fn kill(id: i32, signal: i32) -> i32;
     }
-    let Some(pid) = i32::try_from(pid).ok().filter(|pid| *pid != 0) else { return false };
+    let id = i32::try_from(id).ok().filter(|id| *id != 0)?;
     // SAFETY: signal 0 only asks whether the process exists.
-    unsafe { kill(pid, 0) == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied }
+    let alive = unsafe { kill(id, 0) == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied };
+    alive.then_some(0)
 }
 
 #[cfg(test)]
@@ -324,7 +348,11 @@ mod tests {
 
     #[test]
     fn this_process_is_running_and_an_impossible_one_is_not() {
-        assert!(running(std::process::id()));
-        assert!(!running(2_147_483_647));
+        assert!(running(&myself()));
+        assert!(running(&std::process::id().to_string()));
+        assert!(!running("2147483647 1"));
+        assert!(!running("0000"));
+        // Another process had this number before.
+        assert_eq!(running(&format!("{} 1", std::process::id())), cfg!(unix));
     }
 }

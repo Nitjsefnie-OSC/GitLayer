@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::files::{self, PathSet, Stamp, absolute, exists, fold, join, look, place, stamp};
-use crate::git::{Repo, both, each, joined, running};
+use crate::git::{Repo, both, each, joined, myself, running};
 use crate::{Error, Result, fail, warn};
 
 const BEGIN: &[u8] = b"# >>> gitlayer";
@@ -435,10 +435,9 @@ fn find(text: &[u8], wanted: &[u8]) -> Option<usize> {
     text.windows(wanted.len()).position(|part| part == wanted)
 }
 
-/// The process number at the start of a marker; zero when nobody is working.
-fn owner_of(marker: &str) -> u32 {
-    let digits: String = marker.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().unwrap_or(0)
+/// The process at the start of a marker; zeros when nobody is working.
+fn owner_of(marker: &str) -> &str {
+    marker.split('\n').next().unwrap_or_default()
 }
 
 /// Quotes a path for the shell that Git uses to run hooks.
@@ -722,7 +721,7 @@ impl Drop for GitLayer {
     /// If this command ends leaving a marker, the work is unfinished but nobody is doing it, and the system may give
     /// its number to another program. Zeros of the same length never leave the marker half written.
     fn drop(&mut self) {
-        let owner = std::process::id().to_string();
+        let owner = myself();
         for marker in &self.started {
             // A failure means that the operation finished and removed it.
             let _ = files::overwrite_start(marker, &format!("{owner}\n"), &"0".repeat(owner.len()));
@@ -853,14 +852,15 @@ impl GitLayer {
     /// Takes over an interrupted operation: makes sure its process is gone and releases the lock Git left on the layer's index.
     fn begin(&mut self, at: usize, task: &str) -> Result<()> {
         let marker = self.state_file(at, "layer-busy");
-        let own = std::process::id();
+        let own = myself();
         if let Some(text) = files::read_text(&marker)? {
             let owner = owner_of(&text);
             if owner != own {
                 if running(owner) {
                     return fail(format!(
-                        "Another operation on {} is in progress (process {owner}). If no other git layer command is running, that number now belongs to another program: close it or restart the computer, then run this again.",
-                        self.layers[at].name
+                        "Another operation on {} is in progress (process {}). If no other git layer command is running, that number now belongs to another program: close it or restart the computer, then run this again.",
+                        self.layers[at].name,
+                        owner.split(' ').next().unwrap_or_default()
                     ));
                 }
                 files::remove(&self.state_file(at, "index.lock"))?;
@@ -2407,9 +2407,12 @@ impl GitLayer {
     pub fn commit(&mut self, given: Option<&str>, args: &[String]) -> Result<i32> {
         let at = self.require_active(&layer_name(given)?, false)?;
         self.require_current(at)?;
+        if is_committing(&self.layers[at])? {
+            return fail(format!("Layer {} is already being committed. Finish that commit first: its editor may still be open.", self.layers[at].name));
+        }
         // Written before looking at the others: of two commits at the same time, at least one sees the other and stops.
         let marker = self.state_file(at, "layer-commit");
-        files::write(&marker, format!("{}\n", std::process::id()))?;
+        files::write(&marker, format!("{}\n", myself()))?;
         let result = self.commit_alone(at, args);
         files::remove(&marker)?;
         result
@@ -2792,9 +2795,8 @@ mod tests {
 
     #[test]
     fn a_marker_says_who_is_working() {
-        assert_eq!(owner_of("4321\nupdate"), 4321);
-        assert_eq!(owner_of("0000\n"), 0);
-        assert_eq!(owner_of(""), 0);
+        assert_eq!(owner_of("4321 1234\nupdate"), "4321 1234");
+        assert_eq!(owner_of(""), "");
     }
 
     #[test]
