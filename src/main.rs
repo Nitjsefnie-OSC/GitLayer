@@ -7,7 +7,7 @@ mod json;
 
 use std::io::{self, BufRead, IsTerminal, Write};
 
-use engine::{Conflict, FileChange, GitLayer, LayerStatus, SwitchReport};
+use engine::{Conflict, FileChange, GitLayer, LayerStatus, SwitchReport, list};
 use json::Json;
 
 /// A message for the user: what happened and how to continue.
@@ -75,17 +75,6 @@ fn describe(layer: &LayerStatus) -> String {
         notes.push("interrupted: run on or off again".to_owned());
     }
     format!("active; {}", notes.join(", "))
-}
-
-/// Paths ready to paste in a command.
-fn list<'a>(files: impl IntoIterator<Item = &'a String>) -> String {
-    let files: Vec<&String> = files.into_iter().collect();
-    if files.len() > 5 {
-        return "<files>".to_owned();
-    }
-    let plain = |letter: char| letter.is_ascii_alphanumeric() || matches!(letter, '_' | '.' | '/' | '-');
-    let quoted: Vec<String> = files.iter().map(|file| if file.chars().all(plain) { (*file).clone() } else { format!("\"{file}\"") }).collect();
-    quoted.join(" ")
 }
 
 /// How to finish an update that changed the same place as the user's edits.

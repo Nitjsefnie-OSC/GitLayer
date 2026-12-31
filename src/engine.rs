@@ -115,6 +115,14 @@ struct Changes {
     modified: Vec<FileChange>,
 }
 
+impl Changes {
+    /// The changed files, once each.
+    fn paths(self) -> Vec<String> {
+        let mut once = HashSet::new();
+        self.staged.into_iter().chain(self.modified).map(|item| item.path).filter(|path| once.insert(path.clone())).collect()
+    }
+}
+
 struct Worktree {
     path: String,
     head: String,
@@ -158,6 +166,12 @@ pub struct GitLayer {
     orphans: Vec<String>,
     /// Markers of operations this command started.
     started: Vec<String>,
+    /// `info/exclude` as this command last read or wrote it.
+    exclude: Vec<u8>,
+    /// Rules of the layers when `exclude` was read or written.
+    known: BTreeSet<String>,
+    /// Another command changed `info/exclude` or the active layers while this one was working.
+    shared: bool,
 }
 
 /// The first files, for a message.
@@ -166,15 +180,137 @@ pub fn preview(files: &[String]) -> String {
     if files.len() > 5 { format!("{shown} and {} more", files.len() - 5) } else { shown }
 }
 
+/// Paths ready to paste in a command.
+pub fn list<'a>(files: impl IntoIterator<Item = &'a String>) -> String {
+    let files: Vec<&String> = files.into_iter().collect();
+    if files.len() > 5 {
+        return "<files>".to_owned();
+    }
+    let plain = |letter: char| letter.is_ascii_alphanumeric() || matches!(letter, '_' | '.' | '/' | '-');
+    let quoted: Vec<String> = files.iter().map(|file| if file.chars().all(plain) { (*file).clone() } else { format!("\"{file}\"") }).collect();
+    quoted.join(" ")
+}
+
 fn unresolved(layer: &ActiveLayer) -> String {
     let paths: Vec<String> = layer.files.conflicts.iter().map(|item| item.path.clone()).collect();
     format!("Layer {} has files in conflict: {}. Run git layer status to see how to finish.", layer.name, preview(&paths))
+}
+
+fn exclude_file(repo: &Repo) -> String {
+    join(&repo.common_dir, "info/exclude")
+}
+
+/// Splits `info/exclude` into what belongs to the user, byte by byte, and the rules of the layers.
+fn split_exclude(text: &[u8]) -> Result<(Vec<u8>, BTreeSet<String>)> {
+    let Some(start) = find(text, BEGIN) else { return Ok((text.to_vec(), BTreeSet::new())) };
+    let Some(length) = find(&text[start..], END) else { return fail("Incomplete gitlayer block in info/exclude.") };
+    let (block, rest) = (&text[start + BEGIN.len()..start + length], &text[start + length + END.len()..]);
+    let rest = rest.strip_prefix(b"\r\n").or_else(|| rest.strip_prefix(b"\n")).unwrap_or(rest);
+    let rules = String::from_utf8_lossy(block).lines().filter(|line| !line.is_empty()).map(str::to_owned).collect();
+    Ok(([&text[..start], rest].concat(), rules))
+}
+
+fn join_exclude(mut text: Vec<u8>, rules: &BTreeSet<String>) -> Vec<u8> {
+    if rules.is_empty() {
+        return text;
+    }
+    if !text.is_empty() && !text.ends_with(b"\n") {
+        text.push(b'\n');
+    }
+    for line in std::iter::once(BEGIN).chain(rules.iter().map(String::as_bytes)).chain([END]) {
+        text.extend_from_slice(line);
+        text.push(b'\n');
+    }
+    text
 }
 
 /// The context that a worktree folder points at.
 fn context_of(stub: &str) -> Result<Option<String>> {
     let text = files::read_text(&join(stub, ".git"))?.unwrap_or_default();
     Ok(text.lines().find_map(|line| line.strip_prefix("gitdir: ")).map(|admin| absolute(stub, admin)))
+}
+
+/// What matters in the options of `git restore`.
+#[derive(Debug, Default, PartialEq)]
+struct RestoreArgs {
+    staged: bool,
+    worktree: bool,
+    source: Option<String>,
+    /// Writes hidden files too.
+    ignore_hidden: bool,
+    /// None means all: the paths are in a file, or they were not given.
+    paths: Vec<String>,
+}
+
+impl RestoreArgs {
+    /// An option that is not known is refused: it might write over a file of the user.
+    fn read(args: &[String]) -> Result<Self> {
+        let mut found = Self::default();
+        let mut args = args.iter();
+        let mut from_file = false;
+        while let Some(arg) = args.next() {
+            let (name, value) = arg.split_once('=').map_or((arg.as_str(), None), |(name, value)| (name, Some(value.to_owned())));
+            match name {
+                "--" => found.paths.extend(args.by_ref().cloned()),
+                "--staged" => found.staged = true,
+                "--worktree" => found.worktree = true,
+                "--source" => found.source = value.or_else(|| args.next().cloned()),
+                "--ignore-skip-worktree-bits" => found.ignore_hidden = true,
+                "--pathspec-from-file" => {
+                    from_file = true;
+                    if value.is_none() {
+                        args.next();
+                    }
+                }
+                "--unified" | "--inter-hunk-context" | "--conflict" => {
+                    if value.is_none() {
+                        args.next();
+                    }
+                }
+                "--quiet"
+                | "--progress"
+                | "--no-progress"
+                | "--patch"
+                | "--ours"
+                | "--theirs"
+                | "--merge"
+                | "--ignore-unmerged"
+                | "--overlay"
+                | "--no-overlay"
+                | "--recurse-submodules"
+                | "--no-recurse-submodules"
+                | "--pathspec-file-nul" => {}
+                _ if name.starts_with("--") => {
+                    return fail(format!(
+                        "git layer restore does not know the option {name}. Nothing was restored. Write the full name of an option of git restore."
+                    ));
+                }
+                _ if name.starts_with('-') && name.len() > 1 => {
+                    // Short options can come together, and the last one may have its value right after it.
+                    let mut letters = arg[1..].chars();
+                    while let Some(letter) = letters.next() {
+                        match letter {
+                            'S' => found.staged = true,
+                            'W' => found.worktree = true,
+                            'q' | 'p' | 'm' => {}
+                            's' | 'U' => {
+                                let value = Some(letters.by_ref().collect::<String>()).filter(|value| !value.is_empty()).or_else(|| args.next().cloned());
+                                if letter == 's' {
+                                    found.source = value;
+                                }
+                            }
+                            _ => return fail(format!("git layer restore does not know the option -{letter}. Nothing was restored.")),
+                        }
+                    }
+                }
+                _ => found.paths.push(arg.clone()),
+            }
+        }
+        if from_file {
+            found.paths.clear();
+        }
+        Ok(found)
+    }
 }
 
 fn layer_name(given: Option<&str>) -> Result<String> {
@@ -296,10 +432,11 @@ fn read_layers(repo: &Repo, trees: &HashMap<String, Worktree>) -> Result<Vec<Act
 /// Layer contexts that belonged to a worktree whose folder the user deleted.
 fn find_orphans(repo: &Repo, trees: &HashMap<String, Worktree>) -> Result<Vec<String>> {
     let others = join(&repo.common_dir, "worktrees");
-    let prefix = place(&others) + "/";
     let mut orphans = Vec::new();
-    for (key, tree) in trees {
-        let Some((owner, rest)) = key.strip_prefix(&prefix).and_then(|rest| rest.split_once('/')) else { continue };
+    for tree in trees.values() {
+        // The name as it is on disk: some folders tell upper from lower case, on Windows too.
+        let Some(inside) = files::inside(&others, &absolute("", &tree.path)) else { continue };
+        let Some((owner, rest)) = inside.split_once('/') else { continue };
         if rest.starts_with("layers/") && !exists(&join(&others, owner))? {
             orphans.push(tree.path.clone());
         }
@@ -370,6 +507,7 @@ impl GitLayer {
     /// affects the answer.
     pub fn open(cwd: &str, read_only: bool) -> Result<Self> {
         let mut core = Self::load(cwd, read_only)?;
+        core.known = core.rules();
         core.reconcile()?;
         Ok(core)
     }
@@ -422,6 +560,8 @@ impl GitLayer {
                 events.push(HeadEvent { commit, id: line.replace('\t', " "), subject });
             }
         }
+        // Read before the layers: if it changed when this command writes, somebody else was working.
+        let exclude = files::read(&exclude_file(&repo))?.unwrap_or_default();
         let (tracked, layers) = both(|| read_tracked(&repo), || read_layers(&repo, &trees));
         let orphans = find_orphans(&repo, &trees)?;
         Ok(Self {
@@ -436,6 +576,9 @@ impl GitLayer {
             reports: Vec::new(),
             orphans,
             started: Vec::new(),
+            exclude,
+            known: BTreeSet::new(),
+            shared: false,
             repo,
         })
     }
@@ -578,11 +721,11 @@ impl GitLayer {
             }
             at += 1;
         }
-        if changed {
+        if changed || (!self.repo.read_only && self.rules_are_wrong()?) {
             self.sync_exclude()?;
-            if self.layers.is_empty() {
-                self.watch_switches()?;
-            }
+        }
+        if changed && self.layers.is_empty() {
+            self.watch_switches()?;
         }
         Ok(())
     }
@@ -613,45 +756,54 @@ impl GitLayer {
         Ok(())
     }
 
-    /// Keeps out of the regular `git add .` only the paths that active layers have. The user's own rules are kept as
-    /// they are, byte by byte.
-    fn sync_exclude(&self) -> Result<()> {
+    /// What `info/exclude` needs for the active layers of every worktree.
+    fn rules(&self) -> BTreeSet<String> {
+        self.layers.iter().flat_map(|layer| layer.files.owned()).map(|path| rule(path)).collect()
+    }
+
+    /// Keeps out of the regular `git add .` only the paths that active layers have. All the worktrees share the file,
+    /// so another command may have written its own layer's rules since this one read the state: those stay.
+    fn sync_exclude(&mut self) -> Result<()> {
         if self.repo.read_only {
             return Ok(());
         }
-        let owned: BTreeSet<&String> = self.layers.iter().flat_map(|layer| layer.files.owned()).collect();
-        let info = join(&self.repo.common_dir, "info");
-        let file = join(&info, "exclude");
-        let old = files::read(&file)?.unwrap_or_default();
-        let mut next = old.clone();
-        if let Some(start) = find(&old, BEGIN) {
-            let Some(stop) = find(&old[start..], END) else { return fail("Incomplete gitlayer block in info/exclude.") };
-            let rest = &old[start + stop + END.len()..];
-            next.truncate(start);
-            next.extend_from_slice(rest.strip_prefix(b"\r\n").or_else(|| rest.strip_prefix(b"\n")).unwrap_or(rest));
-        }
-        if !owned.is_empty() {
-            if !next.is_empty() && !next.ends_with(b"\n") {
-                next.push(b'\n');
+        let file = exclude_file(&self.repo);
+        let ours = self.rules();
+        {
+            let _lock = self.repo.lock()?;
+            let old = files::read(&file)?.unwrap_or_default();
+            let new_layer = read_stubs(&self.repo)?.iter().any(|stub| !self.layers.iter().any(|layer| layer.stub == stub.path));
+            self.shared |= old != self.exclude || new_layer;
+            let (user, written) = split_exclude(&old)?;
+            let mut rules = ours.clone();
+            if self.shared {
+                rules.extend(written.into_iter().filter(|rule| !self.known.contains(rule)));
             }
-            next.extend_from_slice(BEGIN);
-            next.push(b'\n');
-            for path in &owned {
-                next.extend_from_slice(rule(path).as_bytes());
-                next.push(b'\n');
+            let next = join_exclude(user, &rules);
+            if old != next {
+                files::create_folder(&join(&self.repo.common_dir, "info"))?;
+                files::replace(&file, &next)?;
             }
-            next.extend_from_slice(END);
-            next.push(b'\n');
+            self.exclude = next;
         }
-        if old != next {
-            files::create_folder(&info)?;
-            files::replace(&file, &next)?;
-        }
+        let count = ours.len();
+        self.known = ours;
         // Many rules make the regular `git status` slow; Git's own untracked cache avoids checking them again.
-        if owned.len() > 1000 && !self.repo.git(["config", "--get", "core.untrackedCache"]).attempt()?.ok() {
+        if count > 1000 && !self.repo.git(["config", "--get", "core.untrackedCache"]).attempt()?.ok() {
             self.repo.git(["config", "--local", "core.untrackedCache", "true"]).run()?;
         }
         Ok(())
+    }
+
+    /// The rules do not match the layers: a command died, or somebody edited the file.
+    fn rules_are_wrong(&self) -> Result<bool> {
+        for at in 0..self.layers.len() {
+            if self.busy(at)? {
+                return Ok(false);
+            }
+        }
+        // An incomplete block is an error only for the commands that write it.
+        Ok(split_exclude(&self.exclude).is_ok_and(|(_, written)| written != self.known))
     }
 
     /// The hook lives in the repository's configuration only while there is an active layer, in any worktree.
@@ -663,7 +815,8 @@ impl GitLayer {
         let has = |text: &str| find(&config, text.as_bytes()).is_some();
         let present = has("[hook \"gitlayer\"]");
         if self.layers.is_empty() {
-            if present {
+            // Another command may be turning a layer on right now.
+            if present && read_stubs(&self.repo)?.is_empty() {
                 self.repo.git(["config", "--local", "--remove-section", HOOK]).attempt()?;
             }
             return Ok(());
@@ -1012,9 +1165,22 @@ impl GitLayer {
         if !self.layers[at].files.conflicts.is_empty() {
             return fail(unresolved(&self.layers[at]));
         }
-        let Changes { staged, modified } = self.changes(at)?;
-        if !staged.is_empty() || !modified.is_empty() {
-            return if stashed { fail(moved.err) } else { self.update_under_edits(at) };
+        let changed = self.changes(at)?.paths();
+        if !changed.is_empty() {
+            if stashed {
+                return fail(moved.err);
+            }
+            let hidden: HashSet<&String> = self.layers[at].files.hidden.iter().collect();
+            let stuck: Vec<String> = changed.into_iter().filter(|file| hidden.contains(file)).collect();
+            if !stuck.is_empty() {
+                // Git merges only into files that are on disk.
+                return fail(format!(
+                    "Layer {name} has new commits, and a staged change of yours is in a hidden file: {}. Nothing was changed. Switch to a branch without that path and run git layer on {name} again, or give up the change with git layer restore {name} --staged {}.",
+                    preview(&stuck),
+                    list(&stuck)
+                ));
+            }
+            return self.update_under_edits(at);
         }
         self.take_out(at, "on")?;
         self.activate(&name)?;
@@ -1172,10 +1338,10 @@ impl GitLayer {
         if resumed {
             self.begin(at, "")?;
         }
-        let Changes { staged, modified } = self.changes(at)?;
+        let changes = self.changes(at)?;
         if resumed {
             // After an interruption, missing or partial files are expected; edited content still blocks.
-            let present: Vec<String> = modified.into_iter().filter(|item| item.status != 'D').map(|item| item.path).collect();
+            let present: Vec<String> = changes.modified.into_iter().filter(|item| item.status != 'D').map(|item| item.path).collect();
             let pending = self.drop_partial(at, &present)?;
             if !pending.is_empty() {
                 return fail(format!(
@@ -1183,20 +1349,26 @@ impl GitLayer {
                     preview(&pending)
                 ));
             }
-        } else if !staged.is_empty() || !modified.is_empty() {
+            return self.take_out(at, "off");
+        }
+        let pending = changes.paths();
+        if !pending.is_empty() {
             self.reserve(at, true)?;
             if !self.layers[at].files.conflicts.is_empty() {
                 return fail(unresolved(&self.layers[at]));
             }
-            let mut pending: Vec<String> = Vec::new();
-            let mut once = HashSet::new();
-            for item in staged.into_iter().chain(modified) {
-                if once.insert(item.path.clone()) {
-                    pending.push(item.path);
-                }
-            }
+            // Of a hidden file only the staged change is the layer's; what is on disk belongs to somebody else.
+            let hidden: HashSet<&String> = self.layers[at].files.hidden.iter().collect();
+            let staged: Vec<String> = pending.iter().filter(|file| hidden.contains(file)).cloned().collect();
+            let (options, note) = if staged.len() == pending.len() {
+                ("--staged", String::new())
+            } else if staged.is_empty() {
+                ("--staged --worktree", String::new())
+            } else {
+                ("--staged --worktree", format!(" For the hidden ones, only --staged: {}.", preview(&staged)))
+            };
             return fail(format!(
-                "Layer {name} has uncommitted changes: {}. Commit them or discard them with git layer restore {name} --staged --worktree <paths>.",
+                "Layer {name} has uncommitted changes: {}. Commit them or discard them with git layer restore {name} {options} <paths>.{note}",
                 preview(&pending)
             ));
         }
@@ -1384,9 +1556,69 @@ impl GitLayer {
 
     pub fn restore(&mut self, given: Option<&str>, args: &[String]) -> Result<i32> {
         let at = self.require_active(&layer_name(given)?, false)?;
+        self.protect_places(at, args)?;
+        let hidden: HashSet<String> = self.layers[at].files.hidden.iter().cloned().collect();
         let code = self.repo.hand_over(Some(&self.layers[at]), "restore", args)?;
+        if !hidden.is_empty() || !self.layers[at].files.conflicts.is_empty() {
+            // Git forgets that a file is hidden when it takes it from a commit.
+            let files = read_files(&self.repo, &self.layers[at])?;
+            let pending: HashSet<&str> = files.conflicts.iter().map(|item| item.path.as_str()).collect();
+            let shown = |file: &&String| !pending.contains(file.as_str()) && (hidden.contains(*file) || self.main.conflicts(file));
+            let again: Vec<String> = files.visible.iter().filter(shown).cloned().collect();
+            self.layers[at].files = files;
+            self.hide(at, &again)?;
+        }
         self.refresh(at)?;
         Ok(code)
+    }
+
+    /// `git restore` writes without asking. It must not reach a path where there is a file that is not the layer's: of
+    /// the selected branch, of another layer, or free.
+    fn protect_places(&self, at: usize, args: &[String]) -> Result<()> {
+        let wanted = RestoreArgs::read(args)?;
+        if wanted.staged && !wanted.worktree {
+            return Ok(());
+        }
+        let layer = &self.layers[at];
+        let from_commit = wanted.staged || wanted.source.is_some();
+        // From the index, Git itself skips the hidden files.
+        let skips_hidden = !from_commit && !wanted.ignore_hidden;
+        if skips_hidden && !layer.files.conflicts.iter().any(|item| self.main.conflicts(&item.path)) {
+            return Ok(());
+        }
+        let mut ask = vec!["ls-files".to_owned(), "-z".to_owned(), "--full-name".to_owned()];
+        if from_commit {
+            ask.push(format!("--with-tree={}", wanted.source.as_deref().unwrap_or("HEAD")));
+        }
+        ask.push("--".to_owned());
+        ask.extend(wanted.paths);
+        let answer = self.repo.git(ask).in_cwd().layer(layer).attempt_with_patterns()?;
+        if !answer.ok() {
+            return fail(answer.err);
+        }
+        let others = self.others(at);
+        let own: HashSet<&String> = layer.files.owned().collect();
+        let hidden: HashSet<&String> = layer.files.hidden.iter().collect();
+        let mut taken = BTreeSet::new();
+        for file in answer.list() {
+            let theirs = self.main.conflicts(&file) || others.conflicts(&file);
+            if (skips_hidden && hidden.contains(&file)) || (own.contains(&file) && !theirs) {
+                continue;
+            }
+            if theirs || exists(&self.on_disk(&file))? {
+                taken.insert(file);
+            }
+        }
+        if taken.is_empty() {
+            return Ok(());
+        }
+        let taken: Vec<String> = taken.into_iter().collect();
+        fail(format!(
+            "Nothing was restored, because this would replace files that are not the layer's: {}. To undo only what is staged in the layer: git layer restore {} --staged {}. To have the layer's version here, move that file to another place, or switch to a branch without it.",
+            preview(&taken),
+            layer.name,
+            list(&taken)
+        ))
     }
 
     pub fn log(&self, given: Option<&str>, args: &[String]) -> Result<i32> {
@@ -1494,6 +1726,32 @@ mod tests {
     #[test]
     fn the_shell_reads_the_quoted_path_as_it_is() {
         assert_eq!(quote("C:/my $tools/git-layer.exe"), r#""C:/my \$tools/git-layer.exe""#);
+    }
+
+    #[test]
+    fn the_rules_of_the_user_stay_byte_by_byte() {
+        let rules = BTreeSet::from(["/b".to_owned(), "/a".to_owned()]);
+        let text = join_exclude(b"*.\xe7\r\n/mine".to_vec(), &rules);
+        assert_eq!(text, b"*.\xe7\r\n/mine\n# >>> gitlayer\n/a\n/b\n# <<< gitlayer\n");
+        let (user, found) = split_exclude(&[&text[..], b"after"].concat()).unwrap();
+        assert_eq!((user, found), (b"*.\xe7\r\n/mine\nafter".to_vec(), rules));
+        assert!(split_exclude(b"/mine\n# >>> gitlayer\n/a\n").is_err());
+    }
+
+    #[test]
+    fn the_options_of_restore_say_what_it_may_write() {
+        let read = |line: &str| RestoreArgs::read(&line.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        let paths = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+        let source = |name: &str| Some(name.to_owned());
+        assert_eq!(read("-SW a b").unwrap(), RestoreArgs { staged: true, worktree: true, paths: paths(&["a", "b"]), ..Default::default() });
+        for line in ["-s HEAD~1 a", "-sHEAD~1 a", "--source HEAD~1 a", "--source=HEAD~1 a", "-qsHEAD~1 -- a"] {
+            assert_eq!(read(line).unwrap(), RestoreArgs { source: source("HEAD~1"), paths: paths(&["a"]), ..Default::default() }, "{line}");
+        }
+        assert_eq!(read("--staged -- -S --source").unwrap(), RestoreArgs { staged: true, paths: paths(&["-S", "--source"]), ..Default::default() });
+        assert_eq!(read("--pathspec-from-file list --ignore-skip-worktree-bits").unwrap(), RestoreArgs { ignore_hidden: true, ..Default::default() });
+        for line in ["--sour=HEAD a", "--no-staged a", "-x a"] {
+            assert!(read(line).is_err(), "{line}");
+        }
     }
 
     #[test]

@@ -27,8 +27,9 @@ There is no state file. What GitLayer needs to remember is in places Git already
 | A block in `.git/info/exclude` | Paths of the layers, so that `git add .` and `git status` ignore them. Your own rules there are kept. |
 | `hook.gitlayer` in the repository's configuration | Calls GitLayer after a branch switch. |
 | `layer-head`, `layer-busy`, `layer-commit` in the context | Last branch position seen, and marks of an operation in progress. |
+| `.git/layers/.lock` | Empty. Held for an instant while `info/exclude` is written, so that two commands do not undo each other. |
 
-`off` removes all of it.
+`off` removes all of it, except the empty lock.
 
 ## It never stops being a branch
 

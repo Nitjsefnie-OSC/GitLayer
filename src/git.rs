@@ -1,16 +1,13 @@
 //! Calls the official Git, without a shell.
 
 use std::borrow::Cow;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::thread;
 
 use crate::engine::ActiveLayer;
-use crate::{Error, Result, fail};
-
-/// GitLayer's own commands do not trigger the hook that calls GitLayer.
-const QUIET_HOOK: [&str; 2] = ["-c", "hook.gitlayer.enabled=false"];
+use crate::{Error, Result, fail, files};
 
 /// The folders of a repository, and how to run Git in it.
 pub struct Repo {
@@ -24,10 +21,14 @@ pub struct Repo {
     pub read_only: bool,
 }
 
+/// A Git command being prepared.
 pub struct Git<'a> {
     repo: &'a Repo,
-    command: Command,
-    name: String,
+    layer: Option<&'a ActiveLayer>,
+    config: Vec<String>,
+    args: Vec<OsString>,
+    in_cwd: bool,
+    untranslated: bool,
     input: Option<Vec<u8>>,
 }
 
@@ -60,11 +61,17 @@ pub fn joined(files: &[String]) -> String {
 }
 
 impl Repo {
-    fn command(&self, folder: &str) -> Command {
+    /// What every call has in common. GitLayer's own commands do not trigger the hook that calls GitLayer.
+    fn command(&self, folder: &str, layer: Option<&ActiveLayer>) -> Command {
         let mut command = Command::new(std::env::var_os("GIT_LAYER_GIT").unwrap_or_else(|| "git".into()));
         command.current_dir(folder);
         for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"] {
             command.env_remove(name);
+        }
+        command.args(["-c", "hook.gitlayer.enabled=false"]);
+        if let Some(layer) = layer {
+            // The user's own sparse-checkout is not the layer's: with it, Git would take files of the user for hidden ones.
+            command.env("GIT_DIR", &layer.admin).env("GIT_WORK_TREE", &self.root).args(["-c", "core.sparseCheckout=false"]);
         }
         command
     }
@@ -76,29 +83,33 @@ impl Repo {
 
     /// Like `git`, with configuration values only for this command.
     pub fn git_with<A: AsRef<OsStr>>(&self, config: &[&str], args: impl IntoIterator<Item = A>) -> Git<'_> {
-        let mut command = self.command(if self.root.is_empty() { &self.cwd } else { &self.root });
-        command.arg("--literal-pathspecs").args(QUIET_HOOK);
-        for value in config {
-            command.arg("-c").arg(value);
+        Git {
+            repo: self,
+            layer: None,
+            config: config.iter().map(|value| (*value).to_owned()).collect(),
+            args: args.into_iter().map(|arg| arg.as_ref().to_owned()).collect(),
+            in_cwd: false,
+            untranslated: false,
+            input: None,
         }
-        let mut args = args.into_iter().peekable();
-        let name = args.peek().map(|name| name.as_ref().to_string_lossy().into_owned()).unwrap_or_default();
-        command.args(args);
-        if self.read_only {
-            command.env("GIT_OPTIONAL_LOCKS", "0");
-        }
-        Git { repo: self, command, name, input: None }
     }
 
     /// Hands the terminal to Git: editor, pager, hooks and signing work as usual.
     pub fn hand_over(&self, layer: Option<&ActiveLayer>, command: &str, args: &[String]) -> Result<i32> {
-        let mut git = self.command(&self.cwd);
-        git.args(QUIET_HOOK);
-        if let Some(layer) = layer {
-            git.args(["-c", "status.showUntrackedFiles=no"]).env("GIT_DIR", &layer.admin).env("GIT_WORK_TREE", &self.root);
+        let mut git = self.command(&self.cwd, layer);
+        if layer.is_some() {
+            git.args(["-c", "status.showUntrackedFiles=no"]);
         }
         let status = git.arg(command).args(args).status().map_err(|error| not_started(&error))?;
         Ok(status.code().unwrap_or(1))
+    }
+
+    /// Held only while the rules of the layers are read and written, so that two commands do not undo each other.
+    /// The system releases it if the process dies. No branch can be called `.lock`, so no layer has this place.
+    pub fn lock(&self) -> Result<Option<std::fs::File>> {
+        let folder = files::join(&self.common_dir, "layers");
+        files::create_folder(&folder)?;
+        files::lock(&files::join(&folder, ".lock"))
     }
 }
 
@@ -106,15 +117,15 @@ fn not_started(error: &std::io::Error) -> Error {
     Error(format!("Git could not be started: {error}"))
 }
 
-impl Git<'_> {
-    pub fn layer(mut self, layer: &ActiveLayer) -> Self {
-        self.command.env("GIT_DIR", &layer.admin).env("GIT_WORK_TREE", &self.repo.root);
+impl<'a> Git<'a> {
+    pub fn layer(mut self, layer: &'a ActiveLayer) -> Self {
+        self.layer = Some(layer);
         self
     }
 
     /// Runs in the folder of the user, where the paths they typed make sense.
     pub fn in_cwd(mut self) -> Self {
-        self.command.current_dir(&self.repo.cwd);
+        self.in_cwd = true;
         self
     }
 
@@ -125,31 +136,58 @@ impl Git<'_> {
 
     /// The answer is read by the program, so it cannot be translated.
     pub fn untranslated(mut self) -> Self {
-        self.command.env("LC_ALL", "C");
+        self.untranslated = true;
         self
+    }
+
+    fn name(&self) -> String {
+        format!("git {}", self.args.first().map(|name| name.to_string_lossy()).unwrap_or_default())
     }
 
     /// Runs, and a failure of Git is an error with its own message.
     pub fn run(self) -> Result<Output> {
-        let name = self.name.clone();
+        let name = self.name();
         let output = self.attempt()?;
         if output.ok() {
             return Ok(output);
         }
-        fail(if output.err.is_empty() { format!("git {name} exited with code {}", output.code) } else { output.err })
+        fail(if output.err.is_empty() { format!("{name} exited with code {}", output.code) } else { output.err })
     }
 
     /// Runs, and the caller decides what a failure of Git means.
-    pub fn attempt(mut self) -> Result<Output> {
-        self.command.stdin(if self.input.is_some() { Stdio::piped() } else { Stdio::null() });
-        self.command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    pub fn attempt(self) -> Result<Output> {
+        self.attempt_with(&["--literal-pathspecs"])
+    }
+
+    /// Like `attempt`, for paths typed by the user for a Git command: `*.md` and `:(top)` mean what they mean to Git.
+    pub fn attempt_with_patterns(self) -> Result<Output> {
+        self.attempt_with(&[])
+    }
+
+    fn attempt_with(self, options: &[&str]) -> Result<Output> {
+        let repo = self.repo;
+        let name = self.name();
+        let mut command = repo.command(if self.in_cwd || repo.root.is_empty() { &repo.cwd } else { &repo.root }, self.layer);
+        command.args(options);
+        for value in &self.config {
+            command.arg("-c").arg(value);
+        }
+        command.args(&self.args);
+        if repo.read_only {
+            command.env("GIT_OPTIONAL_LOCKS", "0");
+        }
+        if self.untranslated {
+            command.env("LC_ALL", "C");
+        }
+        command.stdin(if self.input.is_some() { Stdio::piped() } else { Stdio::null() });
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            self.command.creation_flags(CREATE_NO_WINDOW);
+            command.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = self.command.spawn().map_err(|error| not_started(&error))?;
+        let mut child = command.spawn().map_err(|error| not_started(&error))?;
         let pipe = child.stdin.take();
         let output = thread::scope(|scope| {
             if let (Some(mut pipe), Some(input)) = (pipe, self.input) {
@@ -158,7 +196,7 @@ impl Git<'_> {
             }
             child.wait_with_output()
         });
-        let output = output.map_err(|error| Error(format!("git {} could not be read: {error}", self.name)))?;
+        let output = output.map_err(|error| Error(format!("{name} could not be read: {error}")))?;
         Ok(Output { code: output.status.code().unwrap_or(1), err: String::from_utf8_lossy(&output.stderr).trim().to_owned(), bytes: output.stdout })
     }
 }

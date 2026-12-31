@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::fs::{self, Metadata};
+use std::fs::{self, File, Metadata};
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 
@@ -224,6 +224,13 @@ pub fn replace(path: &str, content: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Waits for the file to be free and holds it until the answer is dropped. Some network folders have no locks: then
+/// there is nothing to hold.
+pub fn lock(path: &str) -> Result<Option<File>> {
+    let file = done(path, File::options().read(true).write(true).create(true).truncate(false).open(disk(path)))?;
+    Ok(file.lock().is_ok().then_some(file))
+}
+
 /// Folders inside a folder, by name. Links are not included.
 pub fn subfolders(path: &str) -> Result<Vec<String>> {
     let Some(entries) = found(path, fs::read_dir(disk(path)))? else { return Ok(Vec::new()) };
@@ -242,7 +249,7 @@ pub fn subfolders(path: &str) -> Result<Vec<String>> {
 pub fn overwrite_start(path: &str, expected: &str, start: &str) -> io::Result<()> {
     use std::io::Write;
     if fs::read(disk(path))?.starts_with(expected.as_bytes()) {
-        fs::OpenOptions::new().write(true).open(disk(path))?.write_all(start.as_bytes())?;
+        File::options().write(true).open(disk(path))?.write_all(start.as_bytes())?;
     }
     Ok(())
 }

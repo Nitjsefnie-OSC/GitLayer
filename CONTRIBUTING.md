@@ -4,7 +4,7 @@ Bug reports are very welcome, above all when a file was lost or changed. Say whi
 
 ## Set up
 
-You need [Rust](https://rust-lang.org) 1.88 or newer. The tests also need [Node.js](https://nodejs.org) 22.18 or newer.
+You need [Rust](https://rust-lang.org) 1.89 or newer. The tests also need [Node.js](https://nodejs.org) 22.18 or newer.
 
 ```powershell
 git clone https://github.com/rabrunos/GitLayer.git
