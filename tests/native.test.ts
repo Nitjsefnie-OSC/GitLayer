@@ -119,7 +119,8 @@ test('an interrupted on or off can be run again until it finishes', () => inRepo
   const admin = join(f.root, '.git/worktrees/ai');
   // What a killed process leaves: the marker with its PID and Git's lock. PID 2^31-1 does not exist.
   const interrupt = (task: 'on' | 'off'): void => {
-    writeFileSync(join(admin, 'layer-busy'), `2147483647\n${task}`);
+    writeFileSync(join(admin, 'layer-busy'), '2147483647\n');
+    if (task === 'on') writeFileSync(join(admin, 'layer-writing'), '');
     writeFileSync(join(admin, 'index.lock'), '');
   };
   // off killed halfway: some files are already gone.
