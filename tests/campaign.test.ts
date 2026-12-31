@@ -707,8 +707,8 @@ test('a file that the user cut after an off that did not finish is kept', () => 
 
 test('a move made by hand in the context, after a commit that died, does not take the branch back', () => inRepo(f => {
   seed(f, 'ai', { 'a.md': 'one\n' });
-  f.write('a.md', 'two\n');
-  f.layer(['commit', 'ai', '-am', 'two']);
+  pull(f, { 'a.md': 'theirs\n' });
+  f.layer(['on', 'ai']);
   const tip = f.git(['rev-parse', 'layer/ai']).trim();
   waiting(f);
   f.layer(['status']);
@@ -716,7 +716,7 @@ test('a move made by hand in the context, after a commit that died, does not tak
   f.layer(['status']);
   assert.equal(f.git(['rev-parse', 'layer/ai']).trim(), tip);
   f.layer(['on', 'ai']);
-  assert.deepEqual([f.git(['rev-parse', 'layer/ai']).trim(), f.read('a.md')], [tip, 'two\n']);
+  assert.deepEqual([f.git(['rev-parse', 'layer/ai']).trim(), f.read('a.md')], [tip, 'theirs\n']);
 }));
 
 test('a commit that git layer did not see does not move the branch that another folder has selected', () => inRepo(f => {
