@@ -54,7 +54,7 @@ test('a missing GitLayer does not disturb the switch', () => inRepo(f => {
   old(f, { 'AGENTS.md': 'old\n' });
   seed(f, 'ai', { 'AGENTS.md': 'layer\n' });
   const command = f.git(['config', '--local', 'hook.gitlayer.command']).trimEnd();
-  f.git(['config', '--local', 'hook.gitlayer.command', command.replaceAll('cli.ts', 'gone.ts')]);
+  f.git(['config', '--local', 'hook.gitlayer.command', command.replace(/(?:cli|git-layer)(?:\.\w+)?"/g, 'gone"')]);
   const left = f.git(['switch', 'old'], { ok: false });
   assert.deepEqual([left.status, left.stderr.trim()], [0, "Switched to branch 'old'"]);
   f.git(['switch', 'main']);
