@@ -13,7 +13,9 @@ const tests = readdirSync(folder).filter(file => file.endsWith('.test.ts')).flat
 ).filter(({ name }) => name.toLowerCase().includes(wanted));
 if (!tests.length) { console.error(`No test has "${wanted}" in its name.`); process.exit(1); }
 
-const parts = Array.from({ length: Math.min(tests.length, 6, Math.max(1, availableParallelism() - 2)) }, (): typeof tests => []);
+// A person's computer keeps two processors free; on GitHub nobody else uses the machine.
+const processors = availableParallelism() - (process.env.CI ? 0 : 2);
+const parts = Array.from({ length: Math.min(tests.length, 6, Math.max(1, processors)) }, (): typeof tests => []);
 tests.forEach((item, index) => parts[index % parts.length]?.push(item));
 const start = Date.now();
 const results = await Promise.all(parts.map(part => new Promise<{ passed: number; code: number | null; output: string }>(resolve => {
