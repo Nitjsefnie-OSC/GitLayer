@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { inRepo, paths, seed, snapshot, state, unchangedMain, type Fixture } from './helpers.ts';
@@ -12,15 +12,15 @@ test('an inactive layer leaves no state: no worktree, exclude rule or configurat
   const exclude = join(f.root, '.git/info/exclude');
   const config = readFileSync(join(f.root, '.git/config'), 'utf8');
   const rules = readFileSync(exclude, 'utf8');
-  seed(f, 'ai/claude', { 'Café notes/naïve [1]!.md': 'accents\n', '#x.md': 'x\n' });
+  seed(f, 'ai/claude', { 'CafÃ© notes/naÃ¯ve [1]!.md': 'accents\n', '#x.md': 'x\n' });
   assert.equal(f.git(['status', '--porcelain']), '');
   f.layer(['off', 'ai/claude']);
-  assert.equal(existsSync(join(f.root, 'Café notes')), false, 'emptied folders go away, as in git switch');
+  assert.equal(existsSync(join(f.root, 'CafÃ© notes')), false, 'emptied folders go away, as in git switch');
   assert.equal(f.git(['worktree', 'list']).trim().split('\n').length, 1);
   assert.equal(readFileSync(exclude, 'utf8'), rules);
   assert.equal(readFileSync(join(f.root, '.git/config'), 'utf8'), config);
   f.layer(['on', 'ai/claude']);
-  assert.equal(f.read('Café notes/naïve [1]!.md'), 'accents\n');
+  assert.equal(f.read('CafÃ© notes/naÃ¯ve [1]!.md'), 'accents\n');
   assert.equal(f.git(['fsck', '--strict']).trim(), '');
 }));
 
@@ -257,4 +257,28 @@ test('moving the repository folder does not break an active layer', () => inRepo
   f.layer(['off', 'ai'], { cwd: moved });
   assert.equal(existsSync(join(moved, 'a.md')), false);
   renameSync(moved, f.root);
+}));
+
+test('a project opened through a link, or by another name, works the same', () => inRepo(f => {
+  const link = join(dirname(f.root), 'link');
+  symlinkSync(f.root, link, 'junction');
+  f.layer(['create', 'ai'], { cwd: link });
+  f.layer(['on', 'ai'], { cwd: link });
+  for (const name of ['one', 'two', 'three', 'four']) f.write(`ai/${name}.md`, `${name}\n`);
+  f.layer(['add', 'ai', 'one.md'], { cwd: join(link, 'ai') });
+  f.layer(['add', 'ai', join(link, 'ai', 'two.md')], { cwd: join(link, 'ai') });
+  f.layer(['add', 'ai', join(f.root, 'ai', 'three.md')], { cwd: link });
+  assert.deepEqual(paths(state(f, 'ai').staged), ['ai/one.md', 'ai/three.md', 'ai/two.md']);
+  f.layer(['add', 'ai', '.'], { cwd: link });
+  f.layer(['commit', 'ai', '-m', 'from the link'], { cwd: link });
+  assert.deepEqual(f.files('layer/ai'), ['ai/four.md', 'ai/one.md', 'ai/three.md', 'ai/two.md']);
+  for (const outside of ['../home/gitconfig', join(link, '..', 'home', 'gitconfig'), dirname(f.root)]) {
+    const refused = f.layer(['add', 'ai', outside], { cwd: link, ok: false });
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /outside the repository/);
+  }
+  f.layer(['off', 'ai'], { cwd: link });
+  assert.equal(existsSync(join(f.root, 'ai')), false);
+  assert.equal(f.git(['status', '--porcelain'], { cwd: link }), '');
+  unlinkSync(link);
 }));
