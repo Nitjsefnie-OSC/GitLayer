@@ -65,7 +65,8 @@ impl Repo {
     fn command(&self, folder: &str, layer: Option<&ActiveLayer>) -> Command {
         let mut command = Command::new(std::env::var_os("GIT_LAYER_GIT").unwrap_or_else(|| "git".into()));
         command.current_dir(folder);
-        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"] {
+        // The last one changes the text that Git writes in its log, and GitLayer reads it.
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_REFLOG_ACTION"] {
             command.env_remove(name);
         }
         command.args(["-c", "hook.gitlayer.enabled=false"]);

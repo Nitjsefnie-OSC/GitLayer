@@ -57,8 +57,9 @@ fn describe(layer: &LayerStatus) -> String {
     if !layer.remotes.is_empty() {
         return format!("available on {}", layer.remotes.join(", "));
     }
+    let in_stash = "edits of yours are in git stash: run on to put them back";
     if !layer.active {
-        return "inactive".to_owned();
+        return if layer.in_stash { format!("inactive; {in_stash}") } else { "inactive".to_owned() };
     }
     let missing = layer.modified.iter().filter(|file| file.status == 'D').count();
     let conflicts = layer.conflicts.len();
@@ -73,6 +74,9 @@ fn describe(layer: &LayerStatus) -> String {
     }
     if layer.interrupted {
         notes.push("interrupted: run on or off again".to_owned());
+    }
+    if layer.in_stash {
+        notes.push(in_stash.to_owned());
     }
     format!("active; {}", notes.join(", "))
 }
@@ -215,6 +219,7 @@ fn status_json(layers: &[LayerStatus]) -> String {
             ("remotes", texts(&layer.remotes)),
             ("outdated", layer.outdated.into()),
             ("interrupted", layer.interrupted.into()),
+            ("inStash", layer.in_stash.into()),
             ("files", texts(&layer.files)),
             ("staged", changes(&layer.staged)),
             ("modified", changes(&layer.modified)),
@@ -271,8 +276,17 @@ fn commit_pending(core: &mut GitLayer) -> Result<i32> {
     Ok(0)
 }
 
+/// Says what the command found out on the way, before its result.
+fn told<T>(core: &mut GitLayer, result: Result<T>) -> Result<T> {
+    for notice in core.notices.drain(..) {
+        warn(&notice);
+    }
+    result
+}
+
 fn turn_on(core: &mut GitLayer, name: Option<&str>) -> Result<i32> {
-    let done = core.on(name)?;
+    let done = core.on(name);
+    let done = told(core, done)?;
     let name = &done.name;
     if let Some(entry) = &done.waiting {
         warn(&explain_waiting(name, entry));
@@ -353,7 +367,8 @@ fn run() -> Result<i32> {
         }
         "on" => return turn_on(&mut core, name),
         "off" => {
-            core.off(name)?;
+            let done = core.off(name);
+            told(&mut core, done)?;
             say(&format!("{shown}: inactive"));
         }
         "add" => {

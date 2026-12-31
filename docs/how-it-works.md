@@ -56,7 +56,7 @@ The hook exists only while a layer is on. It uses the hooks that Git reads from 
 
 ## Interruption
 
-If the process dies halfway, a mark stays in the context and the layer refuses other commands. Running `on` or `off` again finishes the job. A partly written file is deleted only when its content is the exact beginning of the committed version; anything else is kept. During an update your edits are either on disk or in `git stash`, under a name of its own. If it died there, the next `on` goes back to the commit from before, updates again and gives them back, and `off` refuses until then. Edits that cannot come back, because something else is in their place, stay in the stash and the message says so.
+If the process dies halfway, a mark stays in the context and the layer refuses other commands. Running `on` or `off` again finishes the job. A file is taken for partly written, and replaced, only when Git was writing files and the content is the exact beginning of the committed version; anything else is kept. You can have cut a file like that yourself, so what it had stays in Git, and the message says how to see it. During an update your edits are either on disk or in `git stash`, under a name of its own. If it died there, the next `on` goes back to the commit from before, updates again and gives them back, and `off` refuses until then. Edits that cannot come back, because something else is in their place, stay in the stash and the message says so.
 
 ## Speed
 
