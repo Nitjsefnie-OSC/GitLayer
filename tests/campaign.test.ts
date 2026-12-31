@@ -261,7 +261,7 @@ test('a file inside a submodule is not taken for one of the project', () => inRe
   f.git(['init', '-q', 'sub']);
   writeFileSync(join(inside, 'a.txt'), 'a\n');
   f.git(['add', '.'], { cwd: inside });
-  f.git(['commit', '-m', 'sub'], { cwd: inside });
+  f.git(['-c', 'user.name=GitLayer Lab', '-c', 'user.email=lab@example.invalid', 'commit', '-m', 'sub'], { cwd: inside });
   f.git(['add', 'sub']);
   f.git(['commit', '-m', 'submodule']);
   seed(f, 'ai', { 'a.md': 'a\n' });
