@@ -48,7 +48,7 @@ pub fn is_absolute(path: &str) -> bool {
     root_length(&slashes(path)) > 0
 }
 
-/// Full path, without `.` or `..`. It ends in a slash only when it is a root. The disk is not consulted.
+/// Full path, without `.` or `..`; `base` is already one, or empty. It ends in a slash only when it is a root. The disk is not consulted.
 pub fn absolute(base: &str, path: &str) -> String {
     let path = slashes(path);
     let full = match root_length(&path) {
@@ -277,7 +277,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn windows_paths() {
-        assert_eq!(absolute(r"C:\project", r"src\..\bin\.\x"), "C:/project/bin/x");
+        assert_eq!(absolute("C:/project", r"src\..\bin\.\x"), "C:/project/bin/x");
         assert_eq!(absolute("C:/project", "D:/other/"), "D:/other");
         assert_eq!(absolute("C:/project", "c:file"), "C:/project/file");
         assert_eq!(absolute("C:/project", "/file"), "C:/file");
