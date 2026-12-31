@@ -1528,7 +1528,7 @@ impl GitLayer {
             both(|| self.repo.git(["diff-tree", "-r", "--name-status", "--no-renames", "-z", &layer.head, &tip]).layer(layer).run(), || self.changes(at));
         let updated = updated?.list();
         // <status> <path>, each with its own end.
-        let updated: HashMap<&str, &str> = updated.chunks_exact(2).map(|pair| (pair[1].as_str(), pair[0].as_str())).collect();
+        let updated: HashMap<&str, &str> = updated.as_chunks::<2>().0.iter().map(|[status, file]| (file.as_str(), status.as_str())).collect();
         let touched: Vec<String> = changes?.modified.into_iter().map(|item| item.path).filter(|file| updated.contains_key(file.as_str())).collect();
         if touched.is_empty() {
             return Ok(());
