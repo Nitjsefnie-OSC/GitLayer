@@ -128,6 +128,22 @@ function running(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
 }
 
+/**
+ * Markers of operations this process started. If it ends leaving one, the work is unfinished but nobody is doing it,
+ * and the system may give its number to another program. Zeros of the same length never leave the marker half written.
+ */
+const started = new Set<string>();
+process.on('exit', () => {
+  for (const marker of started) {
+    try {
+      const owner = String(process.pid);
+      if (!fs.readFileSync(marker, 'utf8').startsWith(`${owner}\n`)) continue;
+      const open = fs.openSync(marker, 'r+');
+      try { fs.writeSync(open, '0'.repeat(owner.length), 0); } finally { fs.closeSync(open); }
+    } catch { /* The operation finished and removed it. */ }
+  }
+});
+
 interface Paths { conflicts(file: RepositoryPath): boolean }
 
 /** Taken paths, including file × folder conflicts and names that differ only in case on Windows. */
@@ -336,12 +352,13 @@ export class GitLayer {
   /** Takes over an interrupted operation: makes sure its process is gone and releases the lock Git left on the layer's index. */
   private begin(layer: ActiveLayer, task = ''): void {
     const marker = this.file(layer, 'layer-busy');
-    const owner = fs.existsSync(marker) ? parseInt(fs.readFileSync(marker, 'utf8'), 10) : 0;
-    if (owner && owner !== process.pid) {
-      if (running(owner)) throw new Error(`Another operation on ${layer.name} is in progress (process ${owner}).`);
+    const owner = fs.existsSync(marker) ? parseInt(fs.readFileSync(marker, 'utf8'), 10) || 0 : undefined;
+    if (owner !== undefined && owner !== process.pid) {
+      if (owner && running(owner)) throw new Error(`Another operation on ${layer.name} is in progress (process ${owner}). If no other git layer command is running, that number now belongs to another program: close it or restart the computer, then run this again.`);
       fs.rmSync(path.join(layer.admin, 'index.lock'), { force: true });
     }
     fs.writeFileSync(marker, `${process.pid}\n${task}`);
+    started.add(marker);
   }
 
   /**
