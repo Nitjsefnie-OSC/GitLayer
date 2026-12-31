@@ -283,6 +283,9 @@ fn turn_on(core: &mut GitLayer, name: Option<&str>) -> Result<i32> {
     }
     let hidden = if done.hidden > 0 { format!("; {} files hidden because their path is taken (git layer status)", done.hidden) } else { String::new() };
     say(&format!("{name}: active{hidden}"));
+    if let Some(entry) = done.saved {
+        say(&format!("  What you had staged, where it was different from the file, is in {entry}: git show \"{entry}^2:<path>\""));
+    }
     Ok(i32::from(done.waiting.is_some()))
 }
 

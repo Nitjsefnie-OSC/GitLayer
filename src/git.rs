@@ -99,8 +99,11 @@ impl Repo {
     }
 
     /// Hands the terminal to Git: editor, pager, hooks and signing work as usual.
-    pub fn hand_over(&self, layer: Option<&ActiveLayer>, command: &str, args: &[String]) -> Result<i32> {
+    pub fn hand_over(&self, layer: Option<&ActiveLayer>, config: &[String], command: &str, args: &[String]) -> Result<i32> {
         let mut git = self.command(&self.cwd, layer);
+        for value in config {
+            git.arg("-c").arg(value);
+        }
         if layer.is_some() {
             git.args(["-c", "status.showUntrackedFiles=no"]);
         }
