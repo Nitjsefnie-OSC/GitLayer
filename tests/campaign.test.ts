@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { branch, elsewhere, fixture, gitExe, inRepo, paths, pull, rules, seed, state, stopAt, type Fixture } from './helpers.ts';
@@ -202,6 +202,136 @@ test('an update that cannot replace a file says which one and changes nothing', 
   f.cleanup();
 });
 
+/** The filter of `*.sec` files. When it breaks, Git stops in the middle of writing them. */
+function filter(f: Fixture, works: boolean): void {
+  f.git(['config', 'filter.up.clean', 'tr a-z A-Z']);
+  f.git(['config', 'filter.up.required', 'true']);
+  f.git(['config', 'filter.up.smudge', works ? 'tr A-Z a-z' : 'false']);
+  writeFileSync(join(f.root, '.git/info/attributes'), '*.sec filter=up\n');
+}
+const inContext = (f: Fixture): string => `--git-dir=${join(f.root, '.git/worktrees/ai')}`;
+
+test('an update that goes back does not hide an edit made in the same second', () => inRepo(f => {
+  filter(f, true);
+  const time = new Date('2026-01-01T12:00:00Z');
+  f.layer(['create', 'ai']);
+  f.layer(['on', 'ai']);
+  f.write('k.sec', 'one\n');
+  f.write('e.md', 'one\n');
+  utimesSync(join(f.root, 'e.md'), time, time);
+  f.layer(['add', 'ai', '.']);
+  f.layer(['commit', 'ai', '-m', 'Initial']);
+  pull(f, { 'k.sec': 'two\n' });
+  f.write('e.md', 'two\n');
+  utimesSync(join(f.root, 'e.md'), time, time);
+  utimesSync(join(f.root, '.git/worktrees/ai/index'), time, time);
+  filter(f, false);
+  assert.match(f.layer(['on', 'ai'], { ok: false }).stderr, /was not updated/);
+  filter(f, true);
+  assert.deepEqual(paths(state(f, 'ai').modified), ['e.md']);
+  f.layer(['on', 'ai']);
+  assert.match(f.layer(['off', 'ai'], { ok: false }).stderr, /e\.md/);
+  assert.equal(f.read('e.md'), 'two\n');
+}));
+
+for (const place of ['update-ref --no-deref HEAD', 'read-tree', 'checkout-index -f']) {
+  test(`a failed update that dies while it goes back, at ${place}, is finished by the next one`, () => inRepo(f => {
+    filter(f, true);
+    seed(f, 'ai', { 'a.md': 'one\n', 'gone.md': 'one\n', 'k.sec': 'one\n', 'mine.md': 'one\n' });
+    pull(f, { 'a.md': 'theirs\n', 'b.md': 'theirs\n', 'gone.md': null, 'k.sec': 'two\n' });
+    f.write('mine.md', 'mine\n');
+    f.layer(['status']);
+    filter(f, false);
+    stopAt(f, place, ['on', 'ai']);
+    filter(f, true);
+    f.layer(['on', 'ai']);
+    assert.match(f.git(['switch', 'layer/ai'], { ok: false }).stderr, /already used by worktree/);
+    assert.deepEqual(['a.md', 'b.md', 'k.sec', 'mine.md'].map(path => f.read(path)), ['theirs\n', 'theirs\n', 'two\n', 'mine\n']);
+    const { staged, modified, hidden, interrupted, outdated } = state(f, 'ai');
+    assert.deepEqual([staged, paths(modified), hidden, interrupted, outdated], [[], ['mine.md'], [], false, false]);
+    assert.deepEqual([existsSync(join(f.root, 'gone.md')), f.git(['stash', 'list']), f.git(['status', '--porcelain'])], [false, '', '']);
+  }));
+}
+
+for (const [before, after] of [['a', 'a/y.md'], ['a/y.md', 'a'], ['notes.md', 'Notes.md']] as const) {
+  test(`an update from ${before} to ${after} that fails puts ${before} back`, () => inRepo(f => {
+    filter(f, true);
+    seed(f, 'ai', { [before]: 'one\n', 'k.sec': 'one\n' });
+    pull(f, { [before]: null, [after]: 'theirs\n', 'k.sec': 'two\n' });
+    filter(f, false);
+    assert.match(f.layer(['on', 'ai'], { ok: false }).stderr, /was not updated/);
+    const top = (path: string): string => path.split('/')[0] ?? '';
+    assert.deepEqual([f.read(before), readdirSync(f.root).includes(top(before))], ['one\n', true]);
+    const { staged, modified, hidden } = state(f, 'ai');
+    assert.deepEqual([staged, modified, hidden, f.git(['status', '--porcelain'])], [[], [], [], '']);
+    filter(f, true);
+    f.layer(['on', 'ai']);
+    assert.deepEqual([f.read(after), readdirSync(f.root).includes(top(after))], ['theirs\n', true]);
+    assert.deepEqual([state(f, 'ai').modified, f.git(['status', '--porcelain'])], [[], '']);
+  }));
+}
+
+test('an update goes back when somebody ends Git in the middle', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
+  pull(f, { 'a.md': 'theirs\n', 'b.md': 'theirs\n' });
+  const script = join(dirname(f.root), 'home', windows ? 'end.cmd' : 'end.sh');
+  const [file, lock] = [join(f.root, 'a.md'), join(f.root, '.git/worktrees/ai/index.lock')];
+  writeFileSync(script, windows
+    ? `@echo off\r\necho %* | findstr /C:"checkout -q" >nul || goto run\r\ndel "${file}"\r\ntype nul > "${lock}"\r\nexit /b 1\r\n:run\r\n"${gitExe}" %*\r\n`
+    : `#!/bin/sh\ncase "$*" in *"checkout -q"*) rm "${file}"; : > "${lock}"; exit 1;; esac\nexec "${gitExe}" "$@"\n`, { mode: 0o755 });
+  f.env.GIT_LAYER_GIT = script;
+  assert.match(f.layer(['on', 'ai'], { ok: false }).stderr, /Layer ai was not updated/);
+  f.env.GIT_LAYER_GIT = gitExe;
+  assert.deepEqual([f.read('a.md'), f.read('b.md'), state(f, 'ai').modified, existsSync(lock)], ['one\n', 'one\n', [], false]);
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.read('a.md'), f.read('b.md'), state(f, 'ai').modified], ['theirs\n', 'theirs\n', []]);
+}));
+
+test('a commit that fails while the branch moves does not take the new commits for its own', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
+  const before = f.git(['rev-parse', 'layer/ai']).trim();
+  pull(f, { 'b.md': 'theirs\n' });
+  const theirs = f.git(['rev-parse', 'layer/ai']).trim();
+  f.git(['update-ref', 'refs/heads/layer/ai', before]);
+  f.write('a.md', 'mine\n');
+  hook(f, `git update-ref refs/heads/layer/ai ${theirs}\nexit 1`);
+  f.layer(['commit', 'ai', '-am', 'mine'], { ok: false });
+  hook(f, 'exit 0');
+  assert.equal(state(f, 'ai').outdated, true);
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.read('a.md'), f.read('b.md')], ['mine\n', 'theirs\n']);
+  f.layer(['commit', 'ai', '-am', 'mine']);
+  assert.equal(f.git(['show', '--name-only', '--format=', 'layer/ai']).trim(), 'a.md');
+}));
+
+test('a commit still waiting for its message goes to the branch, even when git layer died', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  f.write('a.md', 'mine\n');
+  f.layer(['add', 'ai', '.']);
+  // As `git layer commit` leaves it while the editor is open.
+  writeFileSync(join(f.root, '.git/worktrees/ai/layer-base'), f.git(['rev-parse', 'layer/ai']).trim());
+  f.git([inContext(f), 'symbolic-ref', 'HEAD', 'refs/heads/layer/ai']);
+  f.layer(['status']);
+  f.git([inContext(f), 'commit', '-m', 'mine']);
+  assert.equal(f.git(['show', 'layer/ai:a.md']), 'mine\n');
+  f.layer(['on', 'ai']);
+  const { staged, modified, outdated } = state(f, 'ai');
+  assert.deepEqual([staged, modified, outdated, f.read('a.md')], [[], [], false, 'mine\n']);
+  f.git(['switch', 'layer/ai']);
+}));
+
+test('an update that dies after it puts the edits aside keeps the staged version', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': '1\n2\n3\n4\n5\n' });
+  f.write('a.md', 'staged\n2\n3\n4\n5\n');
+  f.layer(['add', 'ai', 'a.md']);
+  f.write('a.md', 'disk\n2\n3\n4\n5\n');
+  pull(f, { 'a.md': '1\n2\n3\n4\nfive\n' });
+  stopAt(f, 'stash list', ['on', 'ai']);
+  assert.match(f.layer(['on', 'ai']), /is in stash@\{0\}/);
+  assert.equal(f.read('a.md'), 'disk\n2\n3\n4\nfive\n');
+  assert.equal(f.git(['show', 'stash@{0}^2:a.md']), 'staged\n2\n3\n4\n5\n');
+}));
+
 test('an update that stopped halfway leaves alone the files of the branch selected after it', () => inRepo(f => {
   branch(f, 'other', { 'a.md': 'other\n' });
   seed(f, 'ai', { 'a.md': 'one\n', 'notes.md': '1\n2\n3\n' });
@@ -280,19 +410,15 @@ test('a command given for another repository does not act on this one', () => in
 
 for (const [edited, merged] of [['a.md', 'mine\n2\n3\n4\nfive\n'], ['z.md', '1\n2\n3\n4\nfive\n']] as const) {
   test(`an update that a filter stops halfway does not become an edit of the user, who changed ${edited}`, () => inRepo(f => {
-    const smudge = (command: string): void => void f.git(['config', 'filter.up.smudge', command]);
-    f.git(['config', 'filter.up.clean', 'tr a-z A-Z']);
-    f.git(['config', 'filter.up.required', 'true']);
-    smudge('tr A-Z a-z');
-    writeFileSync(join(f.root, '.git/info/attributes'), '*.sec filter=up\n');
+    filter(f, true);
     seed(f, 'ai', { 'a.md': '1\n2\n3\n4\n5\n', 'k.sec': 'one\n', 'z.md': '1\n' });
     pull(f, { 'a.md': '1\n2\n3\n4\nfive\n', 'k.sec': 'two\n', 'new.md': 'new\n' });
     f.write(edited, f.read(edited).replace('1', 'mine'));
-    smudge('false');
+    filter(f, false);
     const failed = f.layer(['on', 'ai'], { ok: false });
     assert.match(failed.stderr, /smudge filter up failed[^]*was not updated[^]*run git layer on ai again/);
     assert.deepEqual([f.read(edited).startsWith('mine'), f.git(['stash', 'list']), state(f, 'ai').interrupted], [true, '', false]);
-    smudge('tr A-Z a-z');
+    filter(f, true);
     f.layer(['on', 'ai']);
     assert.deepEqual(['a.md', 'k.sec', 'new.md'].map(path => f.read(path)), [merged, 'two\n', 'new\n']);
     assert.equal(f.read('z.md'), edited === 'z.md' ? 'mine\n' : '1\n');
@@ -389,5 +515,10 @@ test('a submodule of the layer stays out of the project', () => inRepo(f => {
   rmSync(join(f.root, 'vendor'), { recursive: true, force: true });
   renameSync(join(dirname(f.root), 'vendor'), join(f.root, 'vendor'));
   f.layer(['status']);
+  assert.equal(f.git(['status', '--porcelain']), '');
+  // Another worktree does not have the submodule, and writes the same rules.
+  const other = join(dirname(f.root), 'second');
+  f.git(['worktree', 'add', '--detach', other]);
+  f.layer(['status'], { cwd: other });
   assert.equal(f.git(['status', '--porcelain']), '');
 }));

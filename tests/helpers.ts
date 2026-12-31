@@ -176,11 +176,18 @@ export function elsewhere(f: Fixture, name: string, files: Record<string, string
   f.git(['commit', '-m', 'from elsewhere'], { cwd: tree });
   f.git(['worktree', 'remove', tree]);
 }
-/** Another person's commit to a layer that is in use, as `git pull origin layer/ai:layer/ai` brings it. `git fetch` refuses to. */
-export function pull(f: Fixture, files: Record<string, string>): void {
+/** Another person's commit to a layer that is in use, as `git pull origin layer/ai:layer/ai` brings it. `git fetch` refuses to.
+ *  A path without text is deleted. */
+export function pull(f: Fixture, files: Record<string, string | null>): void {
   const tree = join(dirname(f.root), 'colleague');
   f.git(['worktree', 'add', '--detach', tree, 'layer/ai']);
-  for (const [path, text] of Object.entries(files)) writeFileSync(join(tree, path), text);
+  for (const [path, text] of Object.entries(files)) {
+    if (text === null) f.git(['rm', '-q', path], { cwd: tree });
+    else {
+      mkdirSync(dirname(join(tree, path)), { recursive: true });
+      writeFileSync(join(tree, path), text);
+    }
+  }
   f.git(['add', '.'], { cwd: tree });
   f.git(['commit', '-m', 'colleague'], { cwd: tree });
   f.git(['update-ref', 'refs/heads/layer/ai', f.git(['rev-parse', 'HEAD'], { cwd: tree }).trim()]);
