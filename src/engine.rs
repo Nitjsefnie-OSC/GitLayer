@@ -2149,8 +2149,10 @@ impl GitLayer {
         let ignore = self.state_file(at, "layer-ignore");
         files::write(&ignore, "*\n")?;
         // With that, `git clean -X` would delete the whole project, as `git clean` would without it. A value that Git refuses
-        // stops it, and Git shows the text.
-        let no_clean = format!("git clean is not allowed in a hook of git layer commit: to the layer {name}, every file of the project is a new one");
+        // stops it, and Git shows the text. `git stash -u` runs it too, and fails before it changes the files.
+        let no_clean = format!(
+            "a hook of git layer commit cannot run git clean or git stash -u, because the project is not part of {name}; --no-verify commits without hooks"
+        );
         // HEAD points at the branch only during the commit. If this dies, `layer-base` says of which commit the files are.
         let base = self.state_file(at, "layer-base");
         files::write(&base, &self.layers[at].head)?;
