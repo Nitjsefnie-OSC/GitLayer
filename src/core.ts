@@ -158,6 +158,8 @@ class PathSet implements Paths {
 export class GitLayer {
   declare private readonly cwd: string;
   declare private root: string;
+  /** Where `cwd` is inside `root`, according to Git: `cwd` may be a link or a short Windows name. */
+  declare private folder: string;
   declare private gitDir: string;
   declare private commonDir: string;
   /** Branch selected in regular Git, without refs/heads/; empty when HEAD is detached. */
@@ -207,14 +209,15 @@ export class GitLayer {
   private async load(): Promise<void> {
     const at = { cwd: this.cwd };
     const [dirs, refs, trees, log] = await Promise.all([
-      this.git(['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-dir', '--git-common-dir'], at),
+      this.git(['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-dir', '--git-common-dir', '--show-prefix'], at),
       this.git(['for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads/layer/', 'refs/remotes/*/layer/**'], at),
       this.worktrees(at.cwd),
       this.git(['log', '-g', '-n', '200', '--date=unix', '--format=%H%x09%gd%x09%gs', 'HEAD', '--'], { ...at, allowFailure: true }),
     ]);
-    const [root, gitDir, commonDir] = dirs.out.trim().split(/\r?\n/);
+    const [root, gitDir, commonDir, prefix = ''] = dirs.out.trim().split(/\r?\n/);
     if (!root || !gitDir || !commonDir) throw new Error('Git did not report the repository folders.');
     this.root = root;
+    this.folder = path.join(root, prefix);
     this.gitDir = gitDir;
     this.commonDir = commonDir;
     const selected = trees.get(place(root))?.branch ?? (await this.git(['symbolic-ref', '-q', 'HEAD'], { ...at, allowFailure: true })).out.trim();
@@ -773,10 +776,14 @@ export class GitLayer {
     const layer = this.requireActive(this.name(given));
     this.requireCurrent(layer);
     const wanted = paths.length ? paths : ['.'];
+    const inside = (file: string): string | undefined => {
+      const relative = slash(path.relative(this.root, file));
+      return relative === '..' || relative.startsWith('../') || path.isAbsolute(relative) ? undefined : relative;
+    };
     const scopes = wanted.map(item => {
-      const relative = slash(path.relative(this.root, path.resolve(this.cwd, item)));
-      if (relative === '..' || relative.startsWith('../') || path.isAbsolute(relative)) throw new Error(`Path outside the repository: ${item}`);
-      return relative;
+      const scope = (path.isAbsolute(item) ? inside(item) : undefined) ?? inside(path.resolve(this.folder, path.relative(this.cwd, path.resolve(this.cwd, item))));
+      if (scope === undefined) throw new Error(`Path outside the repository: ${item}`);
+      return scope;
     });
     const at = { cwd: this.cwd };
     const [changed, removed, untracked] = await Promise.all([
