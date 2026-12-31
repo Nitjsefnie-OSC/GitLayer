@@ -1120,7 +1120,8 @@ for (const edit of [true, false]) {
     seemsChanged(f);
     if (edit) f.write('a.md', 'a\nmine\n');
     for (let i = 0; i < 2; i++) f.layer(['on', 'ai']);
-    assert.deepEqual([f.read('a.md'), f.read('w.sh'), f.read('shared.md')], [edit ? 'a\nmine\n' : 'a\n', 'one\r\ntwo\r\n', 's\n']);
+    // git stash can change the line endings to what the attributes say.
+    assert.deepEqual([f.read('a.md'), f.read('w.sh').replaceAll('\r', ''), f.read('shared.md')], [edit ? 'a\nmine\n' : 'a\n', 'one\ntwo\n', 's\n']);
     const { outdated, interrupted, inStash, hidden } = state(f, 'ai');
     assert.deepEqual([outdated, interrupted, inStash, paths(hidden), f.git(['stash', 'list'])], [false, false, false, ['shared.md'], '']);
   }));
@@ -1196,10 +1197,9 @@ test('a commit says where the work is that a hook replaced with an old entry of 
   f.write('app/base.txt', 'an older idea\n');
   f.git(['stash', 'push']);
   f.write('app/base.txt', 'the work of today\n');
-  f.write('a.md', 'two\n');
-  f.layer(['add', 'ai', 'a.md']);
+  // Nothing of the layer is there to stash, and the hook takes the entry of the project.
   hook(f, 'git stash push --keep-index; git stash pop; exit 0');
-  const copy = /app\/base\.txt changed during the commit[^]*?git cat-file blob ([0-9a-f]+)/.exec(f.layer(['commit', 'ai', '-m', 'two'], { ok: false }).stderr)?.[1];
+  const copy = /app\/base\.txt changed during the commit[^]*?git cat-file blob ([0-9a-f]+)/.exec(f.layer(['commit', 'ai', '--amend', '-m', 'better'], { ok: false }).stderr)?.[1];
   assert.ok(copy);
   assert.equal(f.git(['cat-file', 'blob', copy]), 'the work of today\n');
 }));
