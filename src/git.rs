@@ -122,10 +122,15 @@ impl Repo {
     pub fn commit(&self, layer: &ActiveLayer, ignore: &str, editor: &str, args: &[String]) -> Result<i32> {
         let mut git = self.command(&self.cwd, Some(layer));
         git.arg("-c").arg(format!("core.excludesFile={ignore}")).args(["-c", "status.showUntrackedFiles=no"]);
-        if !editor.is_empty() {
+        // To Git, `:` means that no editor opens.
+        if !editor.is_empty() && editor != ":" {
             // The editor can open a terminal, or stay open after the commit. In it, `git switch` would have the layer as its
-            // repository, and replace the files of the project without asking.
-            git.env("GIT_EDITOR", format!("unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_CONFIG_PARAMETERS; {editor}"));
+            // repository, and replace the files of the project without asking. A hook can run $GIT_EDITOR too: with `env` it is
+            // still one command, unless the user wrote several.
+            let names = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_CONFIG_PARAMETERS"];
+            let several = editor.contains(|letter| ";&|(){}<>".contains(letter));
+            let clean = if several { format!("unset {}; {editor}", names.join(" ")) } else { format!("env -u {} {editor}", names.join(" -u ")) };
+            git.env("GIT_EDITOR", clean);
         }
         with_terminal(git, "commit", args)
     }
