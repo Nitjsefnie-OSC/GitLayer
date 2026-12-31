@@ -322,7 +322,7 @@ test('adding a folder says when nothing there can enter the layer', () => inRepo
   f.git(['commit', '-m', 'ignore']);
   seed(f, 'ai', { 'notes/a.md': 'a\n' });
   f.write('build/out.txt', 'out\n');
-  assert.match(f.layer(['add', 'ai', 'build']), /Nothing to add in build\. .*git layer add -f ai build/);
+  assert.match(f.layer(['add', 'ai', 'build']), /Nothing to add in build\n.*git layer add -f ai build\n/);
   assert.doesNotMatch(f.layer(['add', 'ai', 'notes']), /Nothing/);
   assert.match(f.layer(['add', '-f', 'ai', 'build']), /0 updated, 1 new/);
 }));
