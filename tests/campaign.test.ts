@@ -472,6 +472,26 @@ test('an update that cannot take the edits off the disk changes nothing and leav
   f.cleanup();
 });
 
+test('an update that takes only some of the edits off the disk says where they are', { skip: !windows }, async () => {
+  const f = fixture();
+  const text = '1\n2\n3\n4\n5\n';
+  seed(f, 'ai', { 'a.md': text, 'h.md': text });
+  pull(f, { 'a.md': text.replace('5', 'five'), 'h.md': text.replace('5', 'five') });
+  f.write('a.md', text.replace('1', 'mine'));
+  f.write('h.md', text.replace('1', 'mine'));
+  await held(f, 'h.md', () => {
+    for (const time of ['first', 'second']) {
+      assert.match(f.layer(['on', 'ai'], { ok: false }).stderr, /was not updated, and edits of yours are in git stash\. Close the program/, time);
+      assert.equal(f.git(['show', 'stash@{0}:a.md']), text.replace('1', 'mine'), time);
+    }
+  });
+  f.layer(['on', 'ai'], { ok: false });
+  f.layer(['commit', 'ai', '-am', 'the file that was open']);
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.read('a.md'), f.read('h.md')], ['mine\n2\n3\n4\nfive\n', 'mine\n2\n3\n4\nfive\n']);
+  f.cleanup();
+});
+
 test('a layer that cannot follow branch switches says so', () => inRepo(f => {
   f.layer(['create', 'ai']);
   const lock = join(f.root, '.git/config.lock');
