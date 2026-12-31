@@ -20,6 +20,7 @@ export interface LayerStatus {
   remotes: string[];
   outdated: boolean;
   interrupted: boolean;
+  inStash: boolean;
   files: string[];
   staged: FileChange[];
   modified: FileChange[];

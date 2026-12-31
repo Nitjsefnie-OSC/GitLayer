@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { inRepo, paths, seed, snapshot, state, unchangedMain, type Fixture, type GitLayerStatus, type LayerStatus } from './helpers.ts';
@@ -118,31 +118,29 @@ test('an interrupted on or off can be run again until it finishes', () => inRepo
   seed(f, 'ai', files);
   const admin = join(f.root, '.git/worktrees/ai');
   // What a killed process leaves: the marker with its PID and Git's lock. PID 2^31-1 does not exist.
-  const interrupt = (): void => {
-    writeFileSync(join(admin, 'layer-busy'), '2147483647\n');
+  const interrupt = (task: 'on' | 'off'): void => {
+    writeFileSync(join(admin, 'layer-busy'), `2147483647\n${task}`);
     writeFileSync(join(admin, 'index.lock'), '');
   };
   // off killed halfway: some files are already gone.
-  interrupt();
+  interrupt('off');
   unlinkSync(join(f.root, 'a.md'));
   assert.match(f.layer(['status']), /interrupted/);
   assert.match(f.layer(['add', 'ai', '.'], { ok: false }).stderr, /interrupted/);
   f.layer(['on', 'ai']);
   for (const [path, text] of Object.entries(files)) assert.equal(f.read(path), text);
   assert.deepEqual(state(f, 'ai').hidden, []);
-  interrupt();
+  interrupt('off');
   unlinkSync(join(f.root, 'b.md'));
   f.layer(['off', 'ai']);
   for (const path of Object.keys(files)) assert.equal(existsSync(join(f.root, path)), false);
   // on killed halfway: context created, no index and one file already written.
   f.layer(['on', 'ai']);
-  interrupt();
+  interrupt('on');
   unlinkSync(join(admin, 'index'));
   unlinkSync(join(f.root, 'b.md'));
+  // Git stopped in the middle of this one.
   f.write('folder/c.md', '');
-  // Git stopped in the middle of this one, right after the others.
-  const time = statSync(join(f.root, 'a.md')).mtime;
-  utimesSync(join(f.root, 'folder/c.md'), time, time);
   f.layer(['on', 'ai']);
   for (const [path, text] of Object.entries(files)) assert.equal(f.read(path), text);
   assert.deepEqual(state(f, 'ai').modified, []);
@@ -150,7 +148,7 @@ test('an interrupted on or off can be run again until it finishes', () => inRepo
   writeFileSync(join(admin, 'layer-busy'), `${process.pid}\n`);
   assert.match(f.layer(['off', 'ai'], { ok: false }).stderr, /in progress/);
   // Content edited during the interruption is not discarded.
-  interrupt();
+  interrupt('off');
   f.write('a.md', 'edited\n');
   assert.match(f.layer(['off', 'ai'], { ok: false }).stderr, /a\.md.*git layer on ai/);
   assert.match(readFileSync(join(admin, 'layer-busy'), 'utf8'), /^0+\n/, 'the refused command does not leave its number, which Windows may give to another program');

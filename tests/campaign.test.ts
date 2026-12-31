@@ -319,7 +319,7 @@ test('a file of the user that is the beginning of the version of the layer is ke
   f.write('own.env', 'KEY=1\n');
   utimesSync(join(f.root, 'own.env'), old, old);
   f.layer(['on', 'ai']);
-  writeFileSync(join(f.root, '.git/worktrees/ai/layer-busy'), '2147483647\n');
+  writeFileSync(join(f.root, '.git/worktrees/ai/layer-busy'), '2147483647\non');
   f.layer(['on', 'ai']);
   assert.equal(f.read('own.env'), 'KEY=1\n');
   assert.deepEqual(state(f, 'ai').hidden, [{ path: 'own.env', by: 'untracked file' }]);
@@ -661,4 +661,140 @@ test('a submodule of the layer stays out of the project', () => inRepo(f => {
   f.git(['worktree', 'add', '--detach', other]);
   f.layer(['status'], { cwd: other });
   assert.equal(f.git(['status', '--porcelain']), '');
+}));
+
+/** What the message of a replaced file says that it had. */
+function replaced(f: Fixture, path: string, answer: { stderr: string }): string {
+  const copy = new RegExp(`ai: ${path.replaceAll('.', '\\.')} had only the beginning of its content[^]*?git cat-file blob ([0-9a-f]+)`).exec(answer.stderr)?.[1];
+  assert.ok(copy, answer.stderr);
+  return f.git(['cat-file', 'blob', copy]);
+}
+
+for (const next of ['on', 'off']) {
+  test(`after an on that died, ${next} says where the content of a file that the user cut is`, () => inRepo(f => {
+    seed(f, 'ai', { 'a.md': '1\n2\n3\n', 'b.md': 'one\n' });
+    writeFileSync(join(f.root, '.git/worktrees/ai/layer-busy'), '2147483647\non');
+    f.write('a.md', '1\n2\n');
+    f.write('b.md', 'one\n');
+    const answer = f.layer([next, 'ai'], { ok: false });
+    assert.deepEqual([answer.status, replaced(f, 'a.md', answer)], [0, '1\n2\n']);
+    f.layer(['on', 'ai']);
+    assert.deepEqual([f.read('a.md'), state(f, 'ai').modified, state(f, 'ai').hidden], ['1\n2\n3\n', [], []]);
+  }));
+}
+
+test('after an update that died, on says where the content of the files that the user cut is', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': '1\n2\n3\n', 'b.md': 'one\n' });
+  const before = f.git(['rev-parse', 'layer/ai']).trim();
+  pull(f, { 'a.md': '1\n2\n3\n4\n', 'b.md': 'theirs\n', 'own.env': 'KEY=1\nOTHER=2\n' });
+  died(f, before, true);
+  f.write('a.md', '1\n2\n');
+  f.write('own.env', 'KEY=1\n');
+  f.write('b.md', 'theirs\n');
+  const answer = f.layer(['on', 'ai'], { ok: false });
+  assert.deepEqual([answer.status, replaced(f, 'a.md', answer), replaced(f, 'own.env', answer)], [0, '1\n2\n', 'KEY=1\n']);
+  assert.deepEqual([f.read('a.md'), f.read('own.env'), state(f, 'ai').modified], ['1\n2\n3\n4\n', 'KEY=1\nOTHER=2\n', []]);
+}));
+
+test('a file that the user cut after an off that did not finish is kept', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': '1\n2\n3\n', 'b.md': 'one\n' });
+  writeFileSync(join(f.root, '.git/worktrees/ai/layer-busy'), '2147483647\noff');
+  f.write('a.md', '1\n2\n');
+  assert.match(f.layer(['off', 'ai'], { ok: false }).stderr, /some files differ from the commit: a\.md/);
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.read('a.md'), state(f, 'ai').hidden], ['1\n2\n', [{ path: 'a.md', by: 'untracked file' }]]);
+}));
+
+test('a move made by hand in the context, after a commit that died, does not take the branch back', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  f.write('a.md', 'two\n');
+  f.layer(['commit', 'ai', '-am', 'two']);
+  const tip = f.git(['rev-parse', 'layer/ai']).trim();
+  waiting(f);
+  f.layer(['status']);
+  f.git([inContext(f), 'reset', '-q', '--soft', 'HEAD~1']);
+  f.layer(['status']);
+  assert.equal(f.git(['rev-parse', 'layer/ai']).trim(), tip);
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.git(['rev-parse', 'layer/ai']).trim(), f.read('a.md')], [tip, 'two\n']);
+}));
+
+test('a commit that git layer did not see does not move the branch that another folder has selected', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
+  waiting(f);
+  f.layer(['status']);
+  const second = join(dirname(f.root), 'second');
+  f.git(['worktree', 'add', '-q', second, 'layer/ai']);
+  const tip = f.git(['rev-parse', 'layer/ai']).trim();
+  f.write('a.md', 'mine\n');
+  f.git([inContext(f), 'commit', '-am', 'mine']);
+  const { staged, outdated } = state(f, 'ai');
+  assert.deepEqual([paths(staged), outdated, f.git(['rev-parse', 'layer/ai']).trim()], [['a.md'], false, tip]);
+  assert.equal(f.git(['status', '--porcelain'], { cwd: second }), '');
+}));
+
+test('an update that fails says that the edits of an older one are in the stash', () => inRepo(f => {
+  filter(f, true);
+  seed(f, 'ai', { 'a.md': '1\n2\n3\n4\n5\n', 'k.sec': 'one\n' });
+  pull(f, { 'a.md': '1\n2\n3\n4\nfive\n', 'k.sec': 'two\n' });
+  f.write('a.md', 'mine\n2\n3\n4\n5\n');
+  f.git([inContext(f), `--work-tree=${f.root}`, 'stash', 'push', '-m', 'your edits to layer/ai, waiting for the update']);
+  filter(f, false);
+  assert.match(f.layer(['on', 'ai'], { ok: false }).stderr, /was not updated[^]*Edits of yours to ai, from an update that did not finish, are in git stash/);
+  assert.match(f.layer(['status']), /^ai: active; .*edits of yours are in git stash: run on to put them back/m);
+  assert.equal(state(f, 'ai').inStash, true);
+  filter(f, true);
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.read('a.md'), state(f, 'ai').inStash, f.git(['stash', 'list'])], ['mine\n2\n3\n4\nfive\n', false, '']);
+}));
+
+test('an update goes back when a filter fails with the text of a lock', () => inRepo(f => {
+  filter(f, true);
+  seed(f, 'ai', { 'a.md': 'one\n', 'k.sec': 'one\n', 'z.md': 'one\n' });
+  pull(f, { 'a.md': 'theirs\n', 'k.sec': 'two\n', 'z.md': 'theirs\n' });
+  f.git(['config', 'filter.up.smudge', 'echo "cannot create keys/index.lock" >&2; false']);
+  assert.match(f.layer(['on', 'ai'], { ok: false }).stderr, /keys\/index\.lock[^]*was not updated/);
+  assert.deepEqual([f.read('a.md'), f.read('z.md'), existsSync(join(f.root, '.git/worktrees/ai/index.lock'))], ['one\n', 'one\n', false]);
+}));
+
+test('an update leaves the lock of another Git command alone', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  pull(f, { 'a.md': 'theirs\n' });
+  const lock = join(f.root, '.git/worktrees/ai/index.lock');
+  writeFileSync(lock, 'theirs');
+  assert.match(f.layer(['on', 'ai'], { ok: false }).stderr, /index\.lock/);
+  assert.deepEqual([existsSync(lock), f.read('a.md')], [true, 'one\n']);
+  rmSync(lock);
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.read('a.md'), state(f, 'ai').modified], ['theirs\n', []]);
+}));
+
+test('an edit keeps the branch from being selected during an interruption too, and only while it is there', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
+  const before = f.git(['rev-parse', 'layer/ai']).trim();
+  pull(f, { 'a.md': 'theirs\n' });
+  died(f, before, false);
+  f.write('b.md', 'mine\n');
+  f.layer(['status']);
+  assert.match(f.git(['switch', 'layer/ai'], { ok: false }).stderr, /already used by worktree/);
+  assert.equal(f.read('b.md'), 'mine\n');
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.read('a.md'), f.read('b.md')], ['theirs\n', 'mine\n']);
+  f.layer(['restore', 'ai', 'b.md']);
+  // An off that stopped, with a file that is already gone.
+  writeFileSync(join(f.root, '.git/worktrees/ai/layer-busy'), '2147483647\noff');
+  unlinkSync(join(f.root, 'a.md'));
+  f.layer(['status']);
+  f.layer(['on', 'ai']);
+  assert.equal(f.read('a.md'), 'theirs\n');
+  f.git(['switch', 'layer/ai']);
+}));
+
+test('a commit is known by its branch when the environment names the action of Git', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  f.write('a.md', 'mine\n');
+  f.env.GIT_REFLOG_ACTION = 'something else';
+  f.layer(['commit', 'ai', '-am', 'mine']);
+  const { staged, modified, outdated } = state(f, 'ai');
+  assert.deepEqual([staged, modified, outdated], [[], [], false]);
 }));
