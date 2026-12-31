@@ -28,6 +28,8 @@ pub struct OnResult {
 pub struct AddResult {
     pub updated: usize,
     pub added: usize,
+    /// What Git complained about while it looked for new files.
+    pub skipped: String,
 }
 
 #[derive(Clone)]
@@ -199,9 +201,37 @@ pub fn list<'a>(files: impl IntoIterator<Item = &'a String>) -> String {
     if files.len() > 5 {
         return "<files>".to_owned();
     }
+    files.into_iter().map(|file| typed(file)).collect::<Vec<_>>().join(" ")
+}
+
+/// Like `list`, for the commands of Git in which `[c].md` also means `c.md`.
+pub fn literal_list<'a>(files: impl IntoIterator<Item = &'a String>) -> String {
+    let exact = |file: &String| if file.starts_with(':') || file.contains(['*', '?', '[']) { format!(":(literal){file}") } else { file.clone() };
+    list(&files.into_iter().map(exact).collect::<Vec<_>>())
+}
+
+/// A path as the user has to type it. In double quotes, the terminal would replace `$name`.
+fn typed(file: &str) -> String {
     let plain = |letter: char| letter.is_ascii_alphanumeric() || matches!(letter, '_' | '.' | '/' | '-');
-    let quoted: Vec<String> = files.iter().map(|file| if file.chars().all(plain) { (*file).clone() } else { format!("\"{file}\"") }).collect();
-    quoted.join(" ")
+    let file = if file.starts_with('-') { format!("./{file}") } else { file.to_owned() };
+    if file.chars().all(plain) {
+        file
+    } else if file.contains(['$', '`']) && !file.contains('\'') {
+        format!("'{file}'")
+    } else {
+        format!("\"{file}\"")
+    }
+}
+
+/// A clone of a single branch, or a remote with a slash in its name, has layers that GitLayer does not see.
+fn unknown(name: &str) -> String {
+    format!("Layer {name} does not exist. If it is on a remote: git fetch origin layer/{name}:layer/{name}")
+}
+
+/// What Git said, and the way out for the most common reason on Windows.
+fn explained(error: &str) -> String {
+    let hint = "\nTo let Git use long paths in this project: git config core.longpaths true";
+    if error.contains("Filename too long") || error.contains("File name too long") { format!("{error}{hint}") } else { error.to_owned() }
 }
 
 fn unresolved(layer: &ActiveLayer) -> String {
@@ -216,7 +246,11 @@ fn exclude_file(repo: &Repo) -> String {
 /// Splits `info/exclude` into what belongs to the user, byte by byte, and the rules of the layers.
 fn split_exclude(text: &[u8]) -> Result<(Vec<u8>, BTreeSet<String>)> {
     let Some(start) = find(text, BEGIN) else { return Ok((text.to_vec(), BTreeSet::new())) };
-    let Some(length) = find(&text[start..], END) else { return fail("Incomplete gitlayer block in info/exclude.") };
+    let Some(length) = find(&text[start..], END) else {
+        return fail(
+            "The block of GitLayer in .git/info/exclude lost its last line. Delete what is left of it, from \"# >>> gitlayer\" on, and run this again.",
+        );
+    };
     let (block, rest) = (&text[start + BEGIN.len()..start + length], &text[start + length + END.len()..]);
     let rest = rest.strip_prefix(b"\r\n").or_else(|| rest.strip_prefix(b"\n")).unwrap_or(rest);
     let rules = String::from_utf8_lossy(block).lines().filter(|line| !line.is_empty()).map(str::to_owned).collect();
@@ -1019,7 +1053,7 @@ impl GitLayer {
             return fail(format!("layer/{name} is the current branch; use regular Git commands."));
         }
         if !self.tips.contains_key(name) && !self.remotes.contains_key(name) {
-            return fail(format!("Layer {name} does not exist."));
+            return fail(unknown(name));
         }
         fail(format!("Layer {name} is inactive; run git layer on {name}."))
     }
@@ -1130,7 +1164,7 @@ impl GitLayer {
         }
         if !self.tips.contains_key(&name) {
             let remote = match self.remotes.get(&name).map(Vec::as_slice) {
-                None | Some([]) => return fail(format!("Layer {name} does not exist.")),
+                None | Some([]) => return fail(unknown(&name)),
                 Some([only]) => only.clone(),
                 Some(several) => {
                     return fail(format!("Layer {name} exists on {}; choose one with git branch layer/{name} <remote>/layer/{name}.", several.join(", ")));
@@ -1212,7 +1246,7 @@ impl GitLayer {
             for file in &different {
                 if !exists(&self.on_disk(file))? {
                     let name = &self.layers[at].name;
-                    return fail(format!("{}\nActivation did not finish; run git layer on {name} again or use git layer off {name}.", result.err));
+                    return fail(format!("{}\nActivation did not finish; run git layer on {name} again or use git layer off {name}.", explained(&result.err)));
                 }
             }
             self.hide(at, &different)?;
@@ -1333,7 +1367,7 @@ impl GitLayer {
                 let missing: Vec<String> = absent.iter().filter(|file| !there.contains(*file)).cloned().collect();
                 self.hide(at, &missing)?;
                 self.sync_exclude()?;
-                return fail(written.err);
+                return fail(explained(&written.err));
             }
         }
         if !same.is_empty() {
@@ -1466,7 +1500,7 @@ impl GitLayer {
                 return fail(format!(
                     "Layer {name} has new commits, and a staged change of yours is in a hidden file: {}. Nothing was changed. Switch to a branch without that path and run git layer on {name} again, or give up the change with git layer restore {name} --staged {}.",
                     preview(&stuck),
-                    list(&stuck)
+                    literal_list(&stuck)
                 ));
             }
             return self.update_under_edits(at, two_versions);
@@ -1777,7 +1811,7 @@ impl GitLayer {
             let left: Vec<String> = self.present(&before)?.into_iter().filter(|file| hidden.contains(file)).collect();
             self.show(at, &left)?;
             let name = &self.layers[at].name;
-            return fail(format!("{}\nLayer {name} was not fully deactivated; run git layer {again} {name} again.", result.err));
+            return fail(format!("{}\nLayer {name} was not fully deactivated; run git layer {again} {name} again.", explained(&result.err)));
         }
         // The rules go away before the context. An interruption must not leave a rule without its file: the user may create
         // another one there, and Git would replace it without asking.
@@ -1842,7 +1876,9 @@ impl GitLayer {
         }
         self.refuse_taken(at, |file| once.contains(file))?;
         // A path ending in a slash is another Git repository inside this one; it does not belong to the layer.
-        let free: Vec<String> = untracked?
+        let untracked = untracked?;
+        let skipped = explained(&untracked.err);
+        let free: Vec<String> = untracked
             .list()
             .into_iter()
             .filter(|file| !file.ends_with('/') && !self.main.conflicts(file) && !others.conflicts(file) && !mine.conflicts(file))
@@ -1852,7 +1888,7 @@ impl GitLayer {
             self.explain(at, item, scope, &selected, &others)?;
         }
         if selected.is_empty() {
-            return Ok(AddResult { updated: 0, added: 0 });
+            return Ok(AddResult { updated: 0, added: 0, skipped });
         }
         for folder in files::all_folders(&free) {
             if look(&self.on_disk(folder))?.is_some_and(|found| found.is_symlink()) {
@@ -1878,7 +1914,7 @@ impl GitLayer {
         if !staged?.ok() {
             self.reserve(at, true)?;
         }
-        Ok(AddResult { updated: own.len(), added: free.len() })
+        Ok(AddResult { updated: own.len(), added: free.len(), skipped })
     }
 
     /// The file on disk of such a conflict is the branch's, and the layer must not take it.
@@ -2113,7 +2149,7 @@ impl GitLayer {
             "Nothing was restored, because this would replace what is not the layer's: {}. To have the layer's version here, move that to another place, or switch to a branch without it. To undo only what is staged in the layer: git layer restore {} --staged {}.",
             preview(&taken),
             layer.name,
-            list(&taken)
+            literal_list(&taken)
         ))
     }
 
@@ -2263,6 +2299,13 @@ mod tests {
         for path in ["a", "!a", ":/a", ":(top)a", ":(icase)exclude", "a:!b"] {
             assert!(!excludes(path), "{path}");
         }
+    }
+
+    #[test]
+    fn a_suggested_command_names_exactly_the_file() {
+        let shown = ["a.md", "a b.md", "-x", "a$b.md", "[c].md"].map(str::to_owned);
+        assert_eq!(list(&shown), r#"a.md "a b.md" ./-x 'a$b.md' "[c].md""#);
+        assert_eq!(literal_list(&shown), r#"a.md "a b.md" ./-x 'a$b.md' ":(literal)[c].md""#);
     }
 
     #[test]

@@ -107,6 +107,7 @@ impl Repo {
         if layer.is_some() {
             git.args(["-c", "status.showUntrackedFiles=no"]);
         }
+        let _waiting = interruption::ignore();
         let status = git.arg(command).args(args).status().map_err(|error| not_started(&error))?;
         Ok(status.code().unwrap_or(1))
     }
@@ -117,6 +118,54 @@ impl Repo {
         let folder = files::join(&self.common_dir, "layers");
         files::create_folder(&folder)?;
         files::lock(&files::join(&folder, ".lock"))
+    }
+}
+
+/// While an editor or a pager has the terminal, Ctrl+C is for it. If GitLayer ended, both would read the same keyboard as
+/// the command line. Unlike an ignored signal, this is not passed on to the programs that GitLayer starts.
+mod interruption {
+    pub struct Waiting;
+
+    #[cfg(windows)]
+    mod system {
+        pub type Handler = unsafe extern "system" fn(u32) -> i32;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(handler: Handler, add: i32) -> i32;
+        }
+        unsafe extern "system" fn stay(event: u32) -> i32 {
+            // Ctrl+C and Ctrl+Break. Closing the window still ends the program.
+            i32::from(event < 2)
+        }
+        pub fn set(on: bool) {
+            // SAFETY: the function given lives as long as the program and touches nothing.
+            unsafe { SetConsoleCtrlHandler(stay, i32::from(on)) };
+        }
+    }
+
+    #[cfg(unix)]
+    mod system {
+        unsafe extern "C" {
+            fn signal(number: i32, handler: usize) -> usize;
+        }
+        extern "C" fn stay(_: i32) {}
+        pub fn set(on: bool) {
+            const SIGINT: i32 = 2;
+            const DEFAULT: usize = 0;
+            // SAFETY: the function given lives as long as the program and touches nothing.
+            unsafe { signal(SIGINT, if on { stay as *const () as usize } else { DEFAULT }) };
+        }
+    }
+
+    pub fn ignore() -> Waiting {
+        system::set(true);
+        Waiting
+    }
+
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            system::set(false);
+        }
     }
 }
 

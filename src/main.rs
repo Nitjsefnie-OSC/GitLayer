@@ -7,7 +7,7 @@ mod json;
 
 use std::io::{self, BufRead, IsTerminal, Write};
 
-use engine::{Conflict, FileChange, GitLayer, LayerStatus, SwitchReport, list};
+use engine::{Conflict, FileChange, GitLayer, LayerStatus, SwitchReport, list, literal_list};
 use json::Json;
 
 /// A message for the user: what happened and how to continue.
@@ -93,10 +93,12 @@ fn explain_conflict(name: &str, conflicts: &[Conflict]) -> String {
         lines.push(format!("    3. git layer commit {name} -m \"message\""));
     }
     if !kept.is_empty() {
+        let kept = literal_list(conflicts.iter().filter(|item| !item.taken && !item.deleted).map(|item| &item.path));
         lines.push(format!("  To give up your edits instead: git layer restore {name} --staged --worktree {kept}"));
     }
     if !taken.is_empty() {
         lines.push(format!("  In conflict, but the file on disk is the one of the selected branch: {taken}"));
+        let taken = literal_list(conflicts.iter().filter(|item| item.taken).map(|item| &item.path));
         lines.push(format!("  A copy of your edits is in git stash. To keep only the layer's version: git layer restore {name} --staged {taken}"));
     }
     lines.join("\n")
@@ -131,7 +133,7 @@ fn explain_hidden(layer: &LayerStatus) -> Vec<String> {
     let name = &layer.name;
     let mut lines = Vec::new();
     if let Some(first) = layer.hidden.iter().find(|file| file.only_staged) {
-        let staged = list(layer.hidden.iter().filter(|file| file.only_staged).map(|file| &file.path));
+        let staged = literal_list(layer.hidden.iter().filter(|file| file.only_staged).map(|file| &file.path));
         let branch = first.by.as_deref().unwrap_or("HEAD");
         lines.push(format!("  Also added to {branch}, with git add -f or because of a ! rule in .gitignore: {staged}"));
         lines.push(format!("  To leave it only in the layer: git rm --cached {staged}, then git layer on {name}"));
@@ -357,6 +359,12 @@ fn run() -> Result<i32> {
             }
             let result = core.add(name, &rest, force)?;
             say(&format!("{shown}: {} updated, {} new files staged", result.updated, result.added));
+            if result.updated + result.added == 0 && !rest.is_empty() && !force {
+                say(&format!("  Nothing to add there. For files that the project ignores: git layer add -f {shown} <paths>"));
+            }
+            if !result.skipped.is_empty() {
+                warn(&result.skipped);
+            }
         }
         "commit" if name.is_none() => return commit_pending(&mut core),
         "commit" => return core.commit(name, &rest),
