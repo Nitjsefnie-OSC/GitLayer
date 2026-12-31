@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fixture, gitExe, inRepo, paths, seed, state, type Fixture } from './helpers.ts';
@@ -21,6 +21,30 @@ function elsewhere(f: Fixture, name: string, files: Record<string, string>): voi
   f.git(['add', '.'], { cwd: tree });
   f.git(['commit', '-m', 'from elsewhere'], { cwd: tree });
   f.git(['worktree', 'remove', tree]);
+}
+/** Something of the user (`mine`) is where the layer has a file (`theirs`): `place` is the path they both need. */
+function inThePlace(f: Fixture, place: string, theirs: string, mine: string): void {
+  seed(f, 'ai', { [theirs]: 'layer\n', 'keep.txt': 'one\n' });
+  f.write('keep.txt', 'two\n');
+  f.layer(['add', 'ai', 'keep.txt']);
+  f.layer(['commit', 'ai', '-m', 'second']);
+  elsewhere(f, 'ai', { 'keep.txt': 'three\n' });
+  rmSync(join(f.root, place), { recursive: true });
+  f.write(mine, 'mine\n');
+  f.write('keep.txt', 'edited\n');
+  const update = f.layer(['on', 'ai'], { ok: false });
+  assert.match(update.stderr, new RegExp(`something of yours is in the place of its files: ${place}\\. Nothing was changed`));
+  for (const args of [['.'], ['-SW', '.'], ['--source=HEAD~1', place], ['--source=HEAD~1', '-SW', '.']]) {
+    const refused = f.layer(['restore', 'ai', ...args], { ok: false });
+    assert.match(refused.stderr, new RegExp(`would replace what is not the layer's: ${place}\\.`), args.join(' '));
+  }
+  assert.equal(f.layer(['off', 'ai'], { ok: false }).status, 1);
+  assert.deepEqual([f.read(mine), f.read('keep.txt'), f.git(['stash', 'list'])], ['mine\n', 'edited\n', '']);
+  // Out of the way, everything goes on.
+  rmSync(join(f.root, place), { recursive: true });
+  f.layer(['restore', 'ai', '.']);
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.read(theirs), f.read('keep.txt')], ['layer\n', 'three\n']);
 }
 const rules = (f: Fixture): string[] => readFileSync(join(f.root, '.git/info/exclude'), 'utf8').split('\n').filter(line => line.startsWith('/'));
 
@@ -82,6 +106,62 @@ test('giving up a conflict after switching branches does not touch the file of t
   assert.equal(f.read('notes.md'), 'mine, not committed\n');
 }));
 
+test('the advice for a conflict after switching branches does not mix the branch with the layer', () => inRepo(f => {
+  branch(f, 'other', { 'notes.md': 'other\n' });
+  seed(f, 'ai', { 'notes.md': 'one\n' });
+  elsewhere(f, 'ai', { 'notes.md': 'two\n' });
+  f.write('notes.md', 'three\n');
+  f.layer(['on', 'ai'], { ok: false });
+  f.git(['switch', 'other']);
+  const status = f.layer(['status']);
+  assert.match(status, /the file on disk is the one of the selected branch: notes\.md\n.*git layer restore ai --staged notes\.md\n/);
+  assert.doesNotMatch(status, /git layer add|--worktree/);
+  assert.match(f.layer(['add', 'ai', '.'], { ok: false }).stderr, /'notes\.md' is in conflict in the layer, and the file on disk is now the one of branch other/);
+  f.git(['switch', 'main']);
+}));
+
+test('a folder of the user in the place of a file of the layer is never deleted', () => inRepo(f => inThePlace(f, 'tools', 'tools', 'tools/mine.txt')));
+test('a file of the user in the place of a folder of the layer is never deleted', () => inRepo(f => inThePlace(f, 'conf', 'conf/x.txt', 'conf')));
+
+test('restore looks at the whole project when its paths are not in the command', () => inRepo(f => {
+  branch(f, 'other', { 'notes.md': 'other\n' });
+  seed(f, 'ai', { 'notes.md': 'layer\n', 'sub/a.md': 'a\n' });
+  f.write('notes.md', 'staged\n');
+  f.layer(['add', 'ai', 'notes.md']);
+  f.git(['switch', 'other']);
+  f.write('notes.md', 'mine\n');
+  f.write('list', ':/notes.md\n');
+  const cwd = join(f.root, 'sub');
+  for (const paths of [['--pathspec-from-file=../list'], [':!a.md'], ['--', ':(exclude)a.md'], [':/']]) {
+    assert.equal(f.layer(['restore', 'ai', '-SW', ...paths], { cwd, ok: false }).status, 1, paths.join(' '));
+    assert.equal(f.read('notes.md'), 'mine\n', paths.join(' '));
+  }
+  // Leaving the hidden file out is enough.
+  f.write('sub/a.md', 'edited\n');
+  f.layer(['restore', 'ai', '-SW', ':/', ':(top,exclude)notes.md'], { cwd });
+  assert.deepEqual([f.read('sub/a.md'), f.read('notes.md')], ['a\n', 'mine\n']);
+}));
+
+test('restoring an old file only in the index does not take the user\'s file in its place', () => inRepo(f => {
+  seed(f, 'ai', { 'gone.md': 'old\n', 'a.md': 'a\n' });
+  unlinkSync(join(f.root, 'gone.md'));
+  f.layer(['add', 'ai', 'gone.md']);
+  f.layer(['commit', 'ai', '-m', 'without gone.md']);
+  f.write('gone.md', 'mine\n');
+  f.layer(['restore', 'ai', '--staged', '--source=HEAD~1', 'gone.md']);
+  assert.deepEqual([paths(state(f, 'ai').staged), state(f, 'ai').hidden], [['gone.md'], [{ path: 'gone.md', by: 'untracked file' }]]);
+  assert.match(f.layer(['off', 'ai'], { ok: false }).stderr, /restore ai --staged <paths>/);
+  assert.equal(f.layer(['restore', 'ai', '--staged', '--worktree', 'gone.md'], { ok: false }).status, 1);
+  f.layer(['restore', 'ai', '--staged', 'gone.md']);
+  f.layer(['off', 'ai']);
+  assert.equal(f.read('gone.md'), 'mine\n');
+  // With the place free, the old version comes back to the disk.
+  unlinkSync(join(f.root, 'gone.md'));
+  f.layer(['on', 'ai']);
+  f.layer(['restore', 'ai', '-SW', '--source=HEAD~1', 'gone.md']);
+  assert.deepEqual([f.read('gone.md'), paths(state(f, 'ai').hidden)], ['old\n', []]);
+}));
+
 test('layers turned on at the same time all keep their files out of git add and git clean', async () => {
   const f = fixture();
   const names = ['one', 'two', 'three'];
@@ -97,6 +177,45 @@ test('layers turned on at the same time all keep their files out of git add and 
   f.git(['clean', '-fd']);
   f.git(['add', '.']);
   assert.deepEqual([f.read('one/a.md'), f.read('two/a.md'), f.git(['status', '--porcelain'])], ['edited\n', 'a\n', '']);
+  f.cleanup();
+});
+
+test('commands at the same time leave exactly the rules of the layers that are on', async () => {
+  const f = fixture();
+  seed(f, 'one', { 'one.md': '1\n', 'both.md': 'one\n' });
+  f.layer(['off', 'one']);
+  seed(f, 'two', { 'two.md': '2\n', 'both.md': 'two\n' });
+  f.layer(['off', 'two']);
+  const tree = join(dirname(f.root), 'tree');
+  f.git(['worktree', 'add', '-b', 'side', tree]);
+  const layer = (args: string[], cwd = f.root): Promise<number | null> => new Promise(resolve => {
+    spawn(gitExe, ['layer', ...args], { cwd, env: f.env, stdio: 'ignore' }).on('close', resolve);
+  });
+  assert.deepEqual(await Promise.all([layer(['on', 'one']), layer(['on', 'two'])]), [0, 0], 'the same path in both');
+  assert.deepEqual(rules(f), ['/both.md', '/one.md', '/two.md']);
+  assert.deepEqual(await Promise.all([layer(['off', 'one']), layer(['on', 'one'], tree)]), [0, 0], 'off here, on there');
+  assert.ok(['/both.md', '/one.md', '/two.md'].every(rule => rules(f).includes(rule)), rules(f).join());
+  assert.deepEqual(await Promise.all([layer(['off', 'two']), layer(['off', 'one'], tree)]), [0, 0], 'both off');
+  assert.deepEqual(rules(f), []);
+  f.layer(['status']);
+  assert.doesNotMatch(readFileSync(join(f.root, '.git/config'), 'utf8'), /gitlayer/);
+  f.cleanup();
+});
+
+test('a linked worktree whose name has capitals keeps its layer where names tell them apart', t => {
+  const f = fixture();
+  const folder = join(f.root, '.git/worktrees');
+  mkdirSync(folder);
+  if (process.platform === 'win32' && spawnSync('fsutil', ['file', 'setCaseSensitiveInfo', folder, 'enable']).status !== 0) { f.cleanup(); t.skip('the system does not allow it'); return; }
+  const tree = join(dirname(f.root), 'MyTree');
+  f.git(['worktree', 'add', '-b', 'side', tree]);
+  f.layer(['create', 'ai'], { cwd: tree });
+  f.layer(['on', 'ai'], { cwd: tree });
+  writeFileSync(join(tree, 'a.md'), 'a\n');
+  f.layer(['add', 'ai', 'a.md'], { cwd: tree });
+  f.layer(['status']);
+  assert.match(f.layer(['status'], { cwd: tree }), /ai: active; 1 staged/);
+  assert.equal(existsSync(join(folder, 'MyTree/layers/ai/.git')), true);
   f.cleanup();
 });
 
