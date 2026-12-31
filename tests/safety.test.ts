@@ -46,6 +46,18 @@ function inThePlace(f: Fixture, place: string, theirs: string, mine: string): vo
   f.layer(['on', 'ai']);
   assert.deepEqual([f.read(theirs), f.read('keep.txt')], ['layer\n', 'three\n']);
 }
+/** Runs a command that dies when it is about to call this command of Git. */
+function stopAt(f: Fixture, place: string, args: string[]): void {
+  const windows = process.platform === 'win32';
+  const script = join(dirname(f.root), 'home', windows ? 'stop.cmd' : 'stop.sh');
+  writeFileSync(script, windows
+    ? `@echo off\r\necho %* | findstr /C:"${place}" >nul && exit /b 1\r\n"${gitExe}" %*\r\n`
+    : `#!/bin/sh\ncase "$*" in *"${place}"*) exit 1;; esac\nexec "${gitExe}" "$@"\n`, { mode: 0o755 });
+  f.env.GIT_LAYER_GIT = script;
+  const { status, stderr } = f.layer(args, { ok: false });
+  f.env.GIT_LAYER_GIT = gitExe;
+  assert.equal(status, 1, `${args.join(' ')} should have stopped at ${place}: ${stderr}`);
+}
 const rules = (f: Fixture): string[] => readFileSync(join(f.root, '.git/info/exclude'), 'utf8').split('\n').filter(line => line.startsWith('/'));
 
 test('restore never writes over the file that is in the place of a hidden one', () => inRepo(f => {
@@ -117,6 +129,7 @@ test('the advice for a conflict after switching branches does not mix the branch
   assert.match(status, /the file on disk is the one of the selected branch: notes\.md\n.*git layer restore ai --staged notes\.md\n/);
   assert.doesNotMatch(status, /git layer add|--worktree/);
   assert.match(f.layer(['add', 'ai', '.'], { ok: false }).stderr, /'notes\.md' is in conflict in the layer, and the file on disk is now the one of branch other/);
+  assert.match(f.layer(['commit', 'ai', '-a', '-m', 'all'], { ok: false }).stderr, /'notes\.md' is in conflict in the layer, and the file on disk is now the one of branch other/);
   f.git(['switch', 'main']);
 }));
 
@@ -174,6 +187,74 @@ test('a new file that got hidden leaves the layer with the command the message g
   assert.equal(f.read('new.md'), 'other\n');
   f.layer(['off', 'ai']);
   assert.equal(f.git(['status', '--porcelain']), '');
+}));
+
+test('a command that stops halfway never leaves a file of the user as if it were the layer\'s', () => inRepo(f => {
+  branch(f, 'other', { 'notes.md': 'other\n' });
+  seed(f, 'ai', { 'notes.md': 'one\n', 'a.md': 'a\n' });
+  f.write('notes.md', 'two\n');
+  f.layer(['add', 'ai', 'notes.md']);
+  f.layer(['commit', 'ai', '-m', 'second']);
+  // Git replaces an ignored file without asking, and refuses when the file is not ignored.
+  const safe = (when: string): void => {
+    assert.match(f.git(['switch', 'other'], { ok: false }).stderr, /would be overwritten/, when);
+    assert.equal(f.read('notes.md'), 'mine\n', when);
+  };
+  const hidden = [{ path: 'notes.md', by: 'untracked file' }];
+  stopAt(f, 'worktree remove', ['off', 'ai']);
+  f.write('notes.md', 'mine\n');
+  safe('off');
+  stopAt(f, 'ls-files -m', ['on', 'ai']);
+  safe('on');
+  f.layer(['status']);
+  safe('status after on');
+  f.layer(['on', 'ai']);
+  assert.deepEqual([state(f, 'ai').hidden, f.read('a.md')], [hidden, 'a\n']);
+  stopAt(f, '--skip-worktree', ['restore', 'ai', '--staged', '--source=HEAD~1', '.']);
+  assert.deepEqual([state(f, 'ai').staged, state(f, 'ai').hidden], [[], hidden], 'nothing changed');
+  safe('restore');
+  f.layer(['restore', 'ai', '--staged', '--source=HEAD~1', '.']);
+  assert.deepEqual([paths(state(f, 'ai').staged), state(f, 'ai').hidden], [['notes.md'], hidden]);
+  safe('restore that ended');
+}));
+
+test('a commit without a hidden file does not take it out of the layer', () => inRepo(f => {
+  branch(f, 'other', { 'notes.md': 'other\n' });
+  seed(f, 'ai', { 'a.md': 'a\n' });
+  f.write('notes.md', 'layer\n');
+  f.layer(['add', 'ai', 'notes.md']);
+  f.layer(['commit', 'ai', '-m', 'second']);
+  f.layer(['off', 'ai']);
+  f.write('notes.md', 'mine\n');
+  f.layer(['on', 'ai']);
+  f.layer(['restore', 'ai', '--staged', '--source=HEAD~1', '.']);
+  assert.deepEqual([state(f, 'ai').staged, rules(f)], [[], ['/a.md']]);
+  assert.match(f.git(['switch', 'other'], { ok: false }).stderr, /would be overwritten/);
+  assert.equal(f.read('notes.md'), 'mine\n');
+}));
+
+test('the layer does not take the file of the branch in the place of one it deleted', () => inRepo(f => {
+  branch(f, 'other', { 'notes.md': 'other\n' });
+  seed(f, 'ai', { 'notes.md': 'layer\n', 'a.md': 'a\n' });
+  unlinkSync(join(f.root, 'notes.md'));
+  f.layer(['add', 'ai', 'notes.md']);
+  f.git(['switch', 'other']);
+  f.write('notes.md', 'edited in other\n');
+  f.layer(['add', 'ai', '.']);
+  assert.deepEqual(state(f, 'ai').staged, [{ status: 'D', path: 'notes.md' }]);
+  assert.match(f.layer(['add', 'ai', 'notes.md'], { ok: false }).stderr, /belongs to branch other/);
+  assert.equal(f.read('notes.md'), 'edited in other\n');
+}));
+
+test('after an interruption, a file whose line endings Git converts is still the layer\'s', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\r\ntwo\r\n', 'b.md': 'b\n' });
+  f.git(['config', 'core.autocrlf', 'true']);
+  const admin = f.git(['-C', join(f.root, '.git/layers/ai'), 'rev-parse', '--absolute-git-dir']).trim();
+  writeFileSync(join(admin, 'layer-busy'), '2147483647\n');
+  f.layer(['on', 'ai']);
+  assert.deepEqual([state(f, 'ai').hidden, state(f, 'ai').modified], [[], []]);
+  f.layer(['off', 'ai']);
+  assert.equal(existsSync(join(f.root, 'a.md')), false);
 }));
 
 test('layers turned on at the same time all keep their files out of git add and git clean', async () => {
