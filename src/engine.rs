@@ -853,13 +853,13 @@ impl GitLayer {
 
     /// Removes files that an interrupted extraction wrote only in part. It applies only to content that is the exact
     /// beginning of the committed version, so nothing that is not already in Git can be deleted.
-    fn drop_partial(&self, at: usize, candidates: &[String]) -> Result<Vec<String>> {
+    fn drop_partial(&self, at: usize, commit: &str, candidates: &[String]) -> Result<Vec<String>> {
         let mut kept = Vec::new();
         for file in candidates {
             let target = self.on_disk(file);
             let mut partial = false;
             if look(&target)?.is_some_and(|found| found.is_file()) {
-                let whole = self.repo.git(["cat-file", "--filters", &format!("HEAD:{file}")]).layer(&self.layers[at]).attempt()?;
+                let whole = self.repo.git(["cat-file", "--filters", &format!("{commit}:{file}")]).layer(&self.layers[at]).attempt()?;
                 partial = whole.ok() && files::read(&target)?.is_some_and(|content| content.len() < whole.bytes.len() && whole.bytes.starts_with(&content));
             }
             if partial { files::remove(&target)? } else { kept.push(file.clone()) }
@@ -1334,7 +1334,7 @@ impl GitLayer {
         if resumed {
             let equal: HashSet<&String> = same.iter().collect();
             let different: Vec<String> = present.into_iter().filter(|file| !equal.contains(file)).collect();
-            let kept: HashSet<String> = self.drop_partial(at, &different)?.into_iter().collect();
+            let kept: HashSet<String> = self.drop_partial(at, "HEAD", &different)?.into_iter().collect();
             partial = different.into_iter().filter(|file| !kept.contains(file)).collect();
         }
         self.bring_back(at, &partial, &same)?;
@@ -1639,28 +1639,31 @@ impl GitLayer {
         let different: HashSet<String> = different.into_iter().collect();
         // What the update added goes first: it can be in the place of a file that it took away, or differ from it only in the
         // capitals. Any other content was written by the user after that.
-        let added: Vec<String> =
-            updated.iter().filter(|(file, status)| **status == "A" && !different.contains(**file)).map(|(file, _)| (*file).to_owned()).collect();
+        let mut added: Vec<String> = updated.iter().filter(|(_, status)| **status == "A").map(|(file, _)| (*file).to_owned()).collect();
         let blocked = PathSet::new(&blocked_folders(&self.repo, &added)?);
-        for file in added {
-            if !blocked.conflicts(&file) && look(&self.on_disk(&file))?.is_some_and(|found| found.is_file()) {
-                files::remove(&self.on_disk(&file))?;
-                files::remove_empty_folders(&self.repo.root, &file);
-            }
+        added.retain(|file| !blocked.conflicts(file));
+        let (unsure, mut added): (Vec<String>, Vec<String>) = self.present(&added)?.into_iter().partition(|file| different.contains(file));
+        added.retain(|file| look(&self.on_disk(file)).is_ok_and(|found| found.is_some_and(|found| found.is_file())));
+        let kept: HashSet<String> = self.drop_partial(at, tip, &unsure)?.into_iter().collect();
+        for file in &added {
+            files::remove(&self.on_disk(file))?;
+        }
+        for file in added.iter().chain(unsure.iter().filter(|file| !kept.contains(*file))) {
+            files::remove_empty_folders(&self.repo.root, file);
         }
         let mut touched: Vec<String> =
             self.changes(at)?.modified.into_iter().map(|item| item.path).filter(|file| updated.contains_key(file.as_str())).collect();
         let blocked = PathSet::new(&blocked_folders(&self.repo, &touched)?);
+        touched.retain(|file| !blocked.conflicts(file));
+        let unsure: Vec<String> = touched.iter().filter(|file| updated.get(file.as_str()) != Some(&"D") && different.contains(*file)).cloned().collect();
+        self.drop_partial(at, tip, &unsure)?;
         let mut gone = HashSet::new();
         for file in &touched {
             if !exists(&self.on_disk(file))? {
                 gone.insert(file.clone());
             }
         }
-        touched.retain(|file| {
-            let new = updated.get(file.as_str()) != Some(&"D") && !different.contains(file);
-            !blocked.conflicts(file) && (new || gone.contains(file))
-        });
+        touched.retain(|file| gone.contains(file) || (updated.get(file.as_str()) != Some(&"D") && !different.contains(file)));
         if touched.is_empty() || self.repo.git(["checkout-index", "-f", "-z", "--stdin"]).layer(&self.layers[at]).input(joined(&touched)).attempt()?.ok() {
             return Ok(());
         }
@@ -1966,7 +1969,7 @@ impl GitLayer {
         if resumed {
             // After an interruption, missing or partial files are expected; edited content still blocks.
             let present: Vec<String> = changes.modified.into_iter().filter(|item| item.status != 'D').map(|item| item.path).collect();
-            let pending = self.drop_partial(at, &present)?;
+            let pending = self.drop_partial(at, "HEAD", &present)?;
             if !pending.is_empty() {
                 return fail(format!(
                     "An operation on {name} was interrupted and some files differ from the commit: {}. Run git layer on {name}; they will be kept.",
