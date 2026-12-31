@@ -890,3 +890,24 @@ test('an update says where the part of a file that a filter keeps out of Git is'
   assert.equal(whole(f, 'other.nb', f.layer(['on', 'ai'], { ok: false })), 'cell\nOUT mine\n');
   assert.deepEqual([f.read('new.md'), state(f, 'ai').hidden], ['mine\n', [{ path: 'new.md', by: 'untracked file' }]]);
 }));
+
+test('the number of a process that ended, now of another program, does not hold the layer', { skip: !windows }, () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  // The number is of this process, which did not start at that moment.
+  writeFileSync(join(f.root, '.git/worktrees/ai/layer-busy'), `${process.pid} 1\n`);
+  assert.equal(state(f, 'ai').interrupted, true);
+  f.layer(['on', 'ai']);
+  assert.equal(state(f, 'ai').interrupted, false);
+}));
+
+test('a second commit waits for the one that has the editor open', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  f.write('a.md', 'mine\n');
+  const marker = join(f.root, '.git/worktrees/ai/layer-commit');
+  writeFileSync(marker, `${process.pid}\n`);
+  assert.match(f.layer(['commit', 'ai', '-am', 'second'], { ok: false }).stderr, /Layer ai is already being committed/);
+  assert.equal(existsSync(marker), true);
+  rmSync(marker);
+  f.layer(['commit', 'ai', '-am', 'first']);
+  assert.equal(state(f, 'ai').modified.length, 0);
+}));
