@@ -271,20 +271,21 @@ for (const [before, after] of [['a', 'a/y.md'], ['a/y.md', 'a'], ['notes.md', 'N
   }));
 }
 
-test('an update goes back when somebody ends Git in the middle', () => inRepo(f => {
+test('an update goes back when somebody ends Git in the middle of a file', () => inRepo(f => {
   seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
-  pull(f, { 'a.md': 'theirs\n', 'b.md': 'theirs\n' });
+  pull(f, { 'a.md': 'theirs\n', 'b.md': 'theirs\n', 'new/c.md': 'theirs\n' });
   const script = join(dirname(f.root), 'home', windows ? 'end.cmd' : 'end.sh');
-  const [file, lock] = [join(f.root, 'a.md'), join(f.root, '.git/worktrees/ai/index.lock')];
+  const [a, b, c, lock] = ['a.md', 'b.md', 'new/c.md', '.git/worktrees/ai/index.lock'].map(path => join(f.root, path));
+  mkdirSync(join(f.root, 'new'));
   writeFileSync(script, windows
-    ? `@echo off\r\necho %* | findstr /C:"checkout -q" >nul || goto run\r\ndel "${file}"\r\ntype nul > "${lock}"\r\nexit /b 1\r\n:run\r\n"${gitExe}" %*\r\n`
-    : `#!/bin/sh\ncase "$*" in *"checkout -q"*) rm "${file}"; : > "${lock}"; exit 1;; esac\nexec "${gitExe}" "$@"\n`, { mode: 0o755 });
+    ? `@echo off\r\necho %* | findstr /C:"checkout -q" >nul || goto run\r\ndel "${a}"\r\n<nul set /p="thei" > "${b}"\r\ntype nul > "${c}"\r\ntype nul > "${lock}"\r\nexit /b 1\r\n:run\r\n"${gitExe}" %*\r\n`
+    : `#!/bin/sh\ncase "$*" in *"checkout -q"*) rm "${a}"; printf thei > "${b}"; : > "${c}"; : > "${lock}"; exit 1;; esac\nexec "${gitExe}" "$@"\n`, { mode: 0o755 });
   f.env.GIT_LAYER_GIT = script;
   assert.match(f.layer(['on', 'ai'], { ok: false }).stderr, /Layer ai was not updated/);
   f.env.GIT_LAYER_GIT = gitExe;
-  assert.deepEqual([f.read('a.md'), f.read('b.md'), state(f, 'ai').modified, existsSync(lock)], ['one\n', 'one\n', [], false]);
+  assert.deepEqual([f.read('a.md'), f.read('b.md'), existsSync(join(f.root, 'new')), state(f, 'ai').modified], ['one\n', 'one\n', false, []]);
   f.layer(['on', 'ai']);
-  assert.deepEqual([f.read('a.md'), f.read('b.md'), state(f, 'ai').modified], ['theirs\n', 'theirs\n', []]);
+  assert.deepEqual([f.read('a.md'), f.read('b.md'), f.read('new/c.md'), state(f, 'ai').modified], ['theirs\n', 'theirs\n', 'theirs\n', []]);
 }));
 
 test('a commit that fails while the branch moves does not take the new commits for its own', () => inRepo(f => {
