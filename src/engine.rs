@@ -1769,7 +1769,14 @@ impl GitLayer {
             }
         }
         touched.retain(|file| gone.contains(file) || (changed(&file) && !different.contains(file)));
-        if touched.is_empty() || self.repo.git(["checkout-index", "-f", "-z", "--stdin"]).layer(&self.layers[at]).input(joined(&touched)).attempt()?.ok() {
+        if touched.is_empty() || self.write_files(at, &touched)? {
+            return Ok(());
+        }
+        // Git stops at the first file whose filter fails, and the ones without a filter do not have to wait for it.
+        let filters = self.repo.git(["check-attr", "-z", "--stdin", "filter"]).layer(&self.layers[at]).input(joined(&touched)).run()?.list();
+        let plain: HashSet<&String> = filters.as_chunks::<3>().0.iter().filter(|[_, _, value]| value == "unspecified").map(|[file, ..]| file).collect();
+        let (plain, filtered): (Vec<String>, Vec<String>) = touched.iter().cloned().partition(|file| plain.contains(file));
+        if self.write_files(at, &plain)? & self.write_files(at, &filtered)? {
             return Ok(());
         }
         // The same filter can fail for the old content too. These files stay hidden, and another `on` brings them back. What is
@@ -1780,6 +1787,11 @@ impl GitLayer {
             files::remove(&self.on_disk(file))?;
         }
         self.hide(at, &touched)
+    }
+
+    /// Writes these files as the layer's index has them, over what is there.
+    fn write_files(&self, at: usize, files: &[String]) -> Result<bool> {
+        Ok(self.repo.git(["checkout-index", "-f", "-z", "--stdin"]).layer(&self.layers[at]).input(joined(files)).attempt()?.ok())
     }
 
     /// Files that the update from this commit should have changed or deleted, and are still as they were.
