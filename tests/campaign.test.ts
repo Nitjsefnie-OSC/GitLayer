@@ -281,3 +281,33 @@ test('adding a folder says when nothing there can enter the layer', () => inRepo
   assert.doesNotMatch(f.layer(['add', 'ai', 'notes']), /Nothing/);
   assert.match(f.layer(['add', '-f', 'ai', 'build']), /0 updated, 1 new/);
 }));
+
+test('an update that cannot take the edits off the disk changes nothing and leaves nothing in the stash', { skip: !windows }, async () => {
+  const f = fixture();
+  seed(f, 'ai', { 'a.md': '1\n2\n3\n4\n5\n', 'b.md': 'b\n' });
+  pull(f, { 'a.md': '1\n2\n3\n4\nfive\n', 'b.md': 'theirs\n' });
+  f.write('a.md', 'mine\n2\n3\n4\n5\n');
+  await held(f, 'a.md', () => {
+    for (const time of ['first', 'second']) {
+      assert.match(f.layer(['on', 'ai'], { ok: false }).stderr, /was not updated, and your edits are still in the files/, time);
+      assert.equal(f.git(['stash', 'list']), '', time);
+    }
+    assert.deepEqual([f.read('a.md'), f.read('b.md')], ['mine\n2\n3\n4\n5\n', 'b\n']);
+    assert.equal(state(f, 'ai').interrupted, false);
+  });
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.read('a.md'), f.read('b.md'), f.git(['stash', 'list'])], ['mine\n2\n3\n4\nfive\n', 'theirs\n', '']);
+  f.cleanup();
+});
+
+test('a layer that cannot follow branch switches says so', () => inRepo(f => {
+  f.layer(['create', 'ai']);
+  const lock = join(f.root, '.git/config.lock');
+  writeFileSync(lock, '');
+  const on = f.layer(['on', 'ai'], { ok: false });
+  assert.match(on.stderr, /config[^]*Layer ai will not follow branch switches until this is solved/);
+  assert.equal(on.status, 0);
+  rmSync(lock);
+  assert.equal(f.layer(['on', 'ai'], { ok: false }).stderr, '');
+  assert.match(f.git(['config', 'hook.gitlayer.command']), /after-switch/);
+}));
