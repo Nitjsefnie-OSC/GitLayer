@@ -72,6 +72,9 @@ impl Repo {
         if let Some(layer) = layer {
             // The user's own sparse-checkout is not the layer's: with it, Git would take files of the user for hidden ones.
             command.env("GIT_DIR", &layer.admin).env("GIT_WORK_TREE", &self.root).args(["-c", "core.sparseCheckout=false"]);
+            if let Some(index) = &layer.index {
+                command.env("GIT_INDEX_FILE", index);
+            }
         }
         command
     }

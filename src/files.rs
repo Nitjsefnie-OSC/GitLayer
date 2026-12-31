@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::{self, File, Metadata};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::PathBuf;
 
 use crate::{Error, Result};
@@ -224,6 +224,30 @@ pub fn replace(path: &str, content: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Copies the file, its time included, and returns the content. By the time of its index, Git knows which files may have
+/// changed after it was written.
+pub fn duplicate(from: &str, to: &str) -> Result<Vec<u8>> {
+    let mut source = done(from, File::open(disk(from)))?;
+    let time = done(from, source.metadata().and_then(|data| data.modified()))?;
+    let mut content = Vec::new();
+    done(from, source.read_to_end(&mut content))?;
+    let mut copy = done(to, File::create(disk(to)))?;
+    done(to, copy.write_all(&content).and_then(|()| copy.set_modified(time)))?;
+    Ok(content)
+}
+
+/// Puts a file in the place of another in one step, and its time goes with it.
+pub fn take_place(from: &str, to: &str) -> Result<()> {
+    for _ in 0..20 {
+        if fs::rename(disk(from), disk(to)).is_ok() {
+            return Ok(());
+        }
+        // On Windows it fails while another program is reading the file.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    done(to, fs::rename(disk(from), disk(to)))
+}
+
 /// Waits for the file to be free and holds it until the answer is dropped. Some network folders have no locks: then
 /// there is nothing to hold.
 pub fn lock(path: &str) -> Result<Option<File>> {
@@ -247,7 +271,6 @@ pub fn subfolders(path: &str) -> Result<Vec<String>> {
 
 /// Writes over the start of a file, only if it begins with `expected`. The length does not change.
 pub fn overwrite_start(path: &str, expected: &str, start: &str) -> io::Result<()> {
-    use std::io::Write;
     if fs::read(disk(path))?.starts_with(expected.as_bytes()) {
         File::options().write(true).open(disk(path))?.write_all(start.as_bytes())?;
     }

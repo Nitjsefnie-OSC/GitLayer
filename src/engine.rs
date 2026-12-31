@@ -93,6 +93,8 @@ pub struct ActiveLayer {
     /// Belongs to the current folder, not to another worktree of the user.
     here: bool,
     files: Files,
+    /// The copy of the index that Git uses instead of the real one, while there is one.
+    pub index: Option<String>,
 }
 
 #[derive(Default)]
@@ -428,6 +430,7 @@ fn read_layers(repo: &Repo, trees: &HashMap<String, Worktree>) -> Result<Vec<Act
             attached: !entry.branch.is_empty(),
             here: place(&stub.base) == own,
             files: Files::default(),
+            index: None,
         };
         layer.files = read_files(repo, &layer)?;
         Ok(layer)
@@ -445,8 +448,16 @@ fn is_busy(layer: &ActiveLayer) -> Result<bool> {
 fn read_again(repo: &Repo, stubs: &[Stub]) -> Option<Vec<ActiveLayer>> {
     let read = |stub: &Stub| -> Result<Option<ActiveLayer>> {
         let Some(admin) = context_of(&stub.path)? else { return Ok(None) };
-        let mut layer =
-            ActiveLayer { name: stub.name.clone(), stub: stub.path.clone(), admin, head: String::new(), attached: false, here: false, files: Files::default() };
+        let mut layer = ActiveLayer {
+            name: stub.name.clone(),
+            stub: stub.path.clone(),
+            admin,
+            head: String::new(),
+            attached: false,
+            here: false,
+            files: Files::default(),
+            index: None,
+        };
         match read_files(repo, &layer) {
             Ok(files) => layer.files = files,
             // Turned off while this was reading.
@@ -1031,7 +1042,7 @@ impl GitLayer {
         self.repo.git(["worktree", "add", "-q", "-f", "-f", "--detach", "--no-checkout", "--lock", "--reason", &reason, &stub, &branch]).run()?;
         let Some(admin) = context_of(&stub)? else { return fail(format!("Git did not create the context of layer {name}.")) };
         let head = self.tips.get(name).cloned().unwrap_or_default();
-        self.layers.push(ActiveLayer { name: name.to_owned(), stub, admin, head, attached: false, here: true, files: Files::default() });
+        self.layers.push(ActiveLayer { name: name.to_owned(), stub, admin, head, attached: false, here: true, files: Files::default(), index: None });
         let at = self.layers.len() - 1;
         self.materialize(at)?;
         self.watch_switches()?;
@@ -1052,19 +1063,19 @@ impl GitLayer {
         let visible = listed?.list();
         let others = self.others(at);
         let blocked = PathSet::new(&blocked_folders(&self.repo, &visible)?);
-        let taken: Vec<String> =
-            visible.iter().filter(|file| self.main.conflicts(file) || others.conflicts(file) || blocked.conflicts(file)).cloned().collect();
+        let (taken, free): (Vec<String>, Vec<String>) =
+            visible.iter().cloned().partition(|file| self.main.conflicts(file) || others.conflicts(file) || blocked.conflicts(file));
+        let present = self.present(&free)?;
         self.layers[at].files = Files { visible, ..Files::default() };
-        self.hide(at, &taken)?;
+        // What is already on disk is the user's until it is compared. With a rule, Git would replace it without asking.
+        self.hide(at, &[taken, present.clone()].concat())?;
         // The rules go in before the files: an interruption does not expose them to the regular `git add .`.
         self.sync_exclude()?;
-        let mut result = self.extract(at)?;
+        let result = self.repo.git_with(&["checkout.workers=8"], ["checkout-index", "-a", "-u"]).layer(&self.layers[at]).attempt()?;
         if !result.ok() {
-            let mut different = self.different(at)?;
-            if resumed && self.drop_partial(at, &different)?.len() < different.len() {
-                result = self.extract(at)?;
-                different = self.different(at)?;
-            }
+            // Something got in the way an instant ago.
+            self.refresh_index(at)?;
+            let different = self.repo.git(["diff-files", "--name-only", "-z"]).layer(&self.layers[at]).run()?.list();
             for file in &different {
                 if !exists(&self.on_disk(file))? {
                     let name = &self.layers[at].name;
@@ -1074,18 +1085,23 @@ impl GitLayer {
             self.hide(at, &different)?;
             self.sync_exclude()?;
         }
+        let same = self.same_content(at, &present)?;
+        let mut partial = Vec::new();
+        if resumed {
+            let equal: HashSet<&String> = same.iter().collect();
+            let different: Vec<String> = present.into_iter().filter(|file| !equal.contains(file)).collect();
+            let kept: HashSet<String> = self.drop_partial(at, &different)?.into_iter().collect();
+            partial = different.into_iter().filter(|file| !kept.contains(file)).collect();
+        }
+        self.bring_back(at, &partial, &same)?;
         self.seen(at)?;
         self.finish(at)
-    }
-
-    fn extract(&self, at: usize) -> Result<Output> {
-        self.repo.git_with(&["checkout.workers=8"], ["checkout-index", "-a", "-u"]).layer(&self.layers[at]).attempt()
     }
 
     /// Compares the files with the index. Without it, Git takes every file just written for a different one.
     fn refresh_index(&self, at: usize) -> Result<()> {
         for _ in 0..20 {
-            if self.repo.git(["update-index", "-q", "--refresh"]).layer(&self.layers[at]).attempt()?.ok() {
+            if self.repo.git(["update-index", "-q", "--unmerged", "--refresh"]).layer(&self.layers[at]).attempt()?.ok() {
                 return Ok(());
             }
             // Another Git command, such as a status, has the index for an instant.
@@ -1093,12 +1109,6 @@ impl GitLayer {
         }
         let name = &self.layers[at].name;
         fail(format!("Another Git command is using layer {name}. When it ends, run git layer on {name} again."))
-    }
-
-    /// Files whose content on disk is not the layer's.
-    fn different(&self, at: usize) -> Result<Vec<String>> {
-        self.refresh_index(at)?;
-        Ok(self.repo.git(["diff-files", "--name-only", "-z"]).layer(&self.layers[at]).run()?.list())
     }
 
     /// Paths of the other layers in this folder.
@@ -1112,6 +1122,32 @@ impl GitLayer {
         taken
     }
 
+    /// Which of these paths have something on disk.
+    fn present(&self, files: &[String]) -> Result<Vec<String>> {
+        let mut folders = HashMap::new();
+        let mut found = Vec::new();
+        for file in files {
+            if let Some((folder, _)) = file.rsplit_once('/') {
+                // Most of the time the layer's folders are not there, and that answers for all of their files.
+                let there = match folders.get(folder) {
+                    Some(there) => *there,
+                    None => {
+                        let there = exists(&self.on_disk(folder))?;
+                        folders.insert(folder, there);
+                        there
+                    }
+                };
+                if !there {
+                    continue;
+                }
+            }
+            if exists(&self.on_disk(file))? {
+                found.push(file.clone());
+            }
+        }
+        Ok(found)
+    }
+
     /// Brings back hidden files whose path is free, or whose place has a file with the same content.
     fn retry_hidden(&mut self, at: usize) -> Result<Vec<String>> {
         let hidden = &self.layers[at].files.hidden;
@@ -1120,57 +1156,66 @@ impl GitLayer {
         }
         let others = self.others(at);
         let blocked = PathSet::new(&blocked_folders(&self.repo, hidden)?);
-        let mut absent = Vec::new();
-        let mut present = Vec::new();
-        for file in hidden {
-            if self.main.conflicts(file) || others.conflicts(file) || blocked.conflicts(file) {
-                continue;
-            }
-            if exists(&self.on_disk(file))? { present.push(file.clone()) } else { absent.push(file.clone()) }
+        let free: Vec<String> =
+            hidden.iter().filter(|file| !self.main.conflicts(file) && !others.conflicts(file) && !blocked.conflicts(file)).cloned().collect();
+        let present = self.present(&free)?;
+        let taken: HashSet<&String> = present.iter().collect();
+        let absent: Vec<String> = free.iter().filter(|file| !taken.contains(file)).cloned().collect();
+        let same = self.same_content(at, &present)?;
+        self.bring_back(at, &absent, &same)?;
+        Ok([absent, same].concat())
+    }
+
+    /// Stops hiding files: the `absent` ones are written, and the `same` ones are on disk as the layer has them.
+    fn bring_back(&mut self, at: usize, absent: &[String], same: &[String]) -> Result<()> {
+        let files = [absent, same].concat();
+        if files.is_empty() {
+            return Ok(());
         }
-        let same = self.same_content(at, present)?;
-        let free = [absent.as_slice(), same.as_slice()].concat();
-        if free.is_empty() {
-            return Ok(free);
-        }
-        self.show(at, &free)?;
+        self.show(at, &files)?;
         self.sync_exclude()?;
         if !absent.is_empty() {
-            self.repo.git(["checkout-index", "-u", "-z", "--stdin"]).layer(&self.layers[at]).input(joined(&absent)).run()?;
+            self.repo.git(["checkout-index", "-u", "-z", "--stdin"]).layer(&self.layers[at]).input(joined(absent)).run()?;
         }
         if !same.is_empty() {
             self.refresh_index(at)?;
         }
-        Ok(free)
+        Ok(())
     }
 
-    /// Which of these files are already what the layer has. Git computes the object each one would become; no content
-    /// is compared here.
-    fn same_content(&self, at: usize, mut candidates: Vec<String>) -> Result<Vec<String>> {
-        let mut regular = HashSet::new();
-        for file in &candidates {
-            if !file.contains('\n') && look(&self.on_disk(file))?.is_some_and(|found| found.is_file()) {
-                regular.insert(file.clone());
-            }
-        }
-        candidates.retain(|file| regular.contains(file));
-        if candidates.is_empty() {
-            return Ok(candidates);
-        }
-        let (index, disk) = both(
-            || self.repo.git(["ls-files", "-s", "-z"]).layer(&self.layers[at]).run(),
-            || self.repo.git(["hash-object", "--stdin-paths"]).input(candidates.join("\n") + "\n").attempt(),
-        );
-        let (index, disk) = (index?.list(), disk?);
-        if !disk.ok() {
+    /// Which of these hidden files are on disk as the layer has them. Git compares them, in a copy of the index where they
+    /// are not hidden.
+    fn same_content(&mut self, at: usize, files: &[String]) -> Result<Vec<String>> {
+        if files.is_empty() {
             return Ok(Vec::new());
         }
-        // <mode> <object> <stage>\t<path>
-        let wanted: HashMap<&str, &str> =
-            index.iter().filter_map(|entry| entry.split_once('\t').and_then(|(version, file)| Some((file, version.split(' ').nth(1)?)))).collect();
-        let text = disk.text();
-        let found = text.lines();
-        Ok(candidates.iter().zip(found).filter(|(file, object)| wanted.get(file.as_str()) == Some(object)).map(|(file, _)| file.clone()).collect())
+        let different = self.on_a_copy(at, false, |core| {
+            let layer = &core.layers[at];
+            core.repo.git(["update-index", "--no-skip-worktree", "-z", "--stdin"]).layer(layer).input(joined(files)).run()?;
+            Ok(core.repo.git(["ls-files", "-m", "-z"]).layer(layer).run()?.list())
+        })?;
+        let different: HashSet<String> = different.into_iter().collect();
+        Ok(files.iter().filter(|file| !different.contains(*file)).cloned().collect())
+    }
+
+    /// Git works on a copy of the layer's index. With `keep`, the copy takes the place of the index in one step at the end:
+    /// an interruption leaves everything as it was.
+    fn on_a_copy<T>(&mut self, at: usize, keep: bool, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let index = self.state_file(at, "index");
+        let copy = self.state_file(at, &format!("layer-index-{}", std::process::id()));
+        let before = files::duplicate(&index, &copy)?;
+        self.layers[at].index = Some(copy.clone());
+        let result = work(self);
+        self.layers[at].index = None;
+        if keep && result.is_ok() && files::read(&copy)?.is_some_and(|after| after != before) {
+            if files::read(&index)?.is_none_or(|now| now != before) {
+                files::remove(&copy)?;
+                return fail(format!("Another command changed layer {} at the same time. Nothing was changed; run this again.", self.layers[at].name));
+            }
+            files::take_place(&copy, &index)?;
+        }
+        files::remove(&copy)?;
+        result
     }
 
     /// After a switch made by regular Git: hides what the new branch has, brings back what it does not, and reports.
@@ -1457,8 +1502,11 @@ impl GitLayer {
             let name = &self.layers[at].name;
             return fail(format!("{}\nLayer {name} was not fully deactivated; run git layer {again} {name} again.", result.err));
         }
-        self.forget(at)?;
-        self.sync_exclude()
+        // The rules go away before the context. An interruption must not leave a rule without its file: the user may create
+        // another one there, and Git would replace it without asking.
+        self.layers[at].files = Files::default();
+        self.sync_exclude()?;
+        self.forget(at)
     }
 
     /// Drops only the layer's context. The branch, its commits and the files on disk do not change.
@@ -1510,17 +1558,12 @@ impl GitLayer {
             }
         }
         for file in removed?.list() {
-            if exists(&self.on_disk(&file))? && once.insert(file.clone()) {
+            let theirs = self.main.conflicts(&file) || others.conflicts(&file);
+            if !theirs && exists(&self.on_disk(&file))? && once.insert(file.clone()) {
                 own.push(file);
             }
         }
-        if let Some(item) = self.conflicts(at).iter().find(|item| item.taken && once.contains(&item.path)) {
-            return fail(format!(
-                "'{}' is in conflict in the layer, and the file on disk is now the one of {}. Run git layer status to see how to finish.",
-                item.path,
-                self.selected()
-            ));
-        }
+        self.refuse_taken(at, |file| once.contains(file))?;
         // A path ending in a slash is another Git repository inside this one; it does not belong to the layer.
         let free: Vec<String> = untracked?
             .list()
@@ -1552,6 +1595,18 @@ impl GitLayer {
             self.reserve(at, true)?;
         }
         Ok(AddResult { updated: own.len(), added: free.len() })
+    }
+
+    /// The file on disk of such a conflict is the branch's, and the layer must not take it.
+    fn refuse_taken(&self, at: usize, wanted: impl Fn(&str) -> bool) -> Result<()> {
+        match self.conflicts(at).iter().find(|item| item.taken && wanted(&item.path)) {
+            None => Ok(()),
+            Some(item) => fail(format!(
+                "'{}' is in conflict in the layer, and the file on disk is now the one of {}. Run git layer status to see how to finish.",
+                item.path,
+                self.selected()
+            )),
+        }
     }
 
     /// The selected branch, in a message.
@@ -1608,6 +1663,7 @@ impl GitLayer {
         let tip = self.repo.git(["rev-parse", &format!("refs/heads/layer/{name}")]).run()?.line();
         self.tips.insert(name, tip.clone());
         self.require_current(at)?;
+        self.refuse_taken(at, |_| true)?;
         for twin in twins {
             let other = &self.layers[twin];
             if self.repo.git(["symbolic-ref", "-q", "HEAD"]).layer(other).attempt()?.ok() {
@@ -1632,35 +1688,42 @@ impl GitLayer {
     pub fn restore(&mut self, given: Option<&str>, args: &[String]) -> Result<i32> {
         let at = self.require_active(&layer_name(given)?, false)?;
         let wanted = RestoreArgs::read(args)?;
-        let only_index = wanted.staged && !wanted.worktree;
-        if !only_index {
+        let code = if wanted.staged && !wanted.worktree {
+            self.restore_index(at, args, wanted.source.is_none())?
+        } else {
             self.protect_places(at, wanted)?;
-        }
-        let before = &self.layers[at].files;
-        let hidden: HashSet<String> = before.hidden.iter().cloned().collect();
-        let visible: HashSet<String> = before.visible.iter().cloned().collect();
-        // Without this, Git does not find a hidden file that no commit of the layer has.
-        let reach_hidden = only_index.then(|| "--ignore-skip-worktree-bits".to_owned());
-        let args: Vec<String> = reach_hidden.into_iter().chain(args.iter().cloned()).collect();
-        let code = self.repo.hand_over(Some(&self.layers[at]), "restore", &args)?;
-
-        // Git forgets that a file is hidden when it takes it from a commit, and may bring to the index a path where the
-        // user has another file.
-        let files = read_files(&self.repo, &self.layers[at])?;
-        let pending: HashSet<&str> = files.conflicts.iter().map(|item| item.path.as_str()).collect();
-        let others = self.others(at);
-        let mut again = Vec::new();
-        for file in files.visible.iter().filter(|file| !pending.contains(file.as_str())) {
-            let theirs = self.main.conflicts(file) || others.conflicts(file);
-            let theirs = theirs || (only_index && (hidden.contains(file) || (!visible.contains(file) && exists(&self.on_disk(file))?)));
-            if theirs {
-                again.push(file.clone());
-            }
-        }
-        self.layers[at].files = files;
-        self.hide(at, &again)?;
+            self.repo.hand_over(Some(&self.layers[at]), "restore", args)?
+        };
         self.refresh(at)?;
         Ok(code)
+    }
+
+    /// Git forgets that a file is hidden when it takes it from a commit, and may bring to the index a path where the user has
+    /// another file. In both cases the file on disk is not the layer's, and the new index says so from the start.
+    fn restore_index(&mut self, at: usize, args: &[String], from_head: bool) -> Result<i32> {
+        // Without this, Git does not find a hidden file that no commit of the layer has. From another commit, it would take
+        // out of the layer the hidden files that are not there.
+        let reach_hidden = from_head.then(|| "--ignore-skip-worktree-bits".to_owned());
+        let args: Vec<String> = reach_hidden.into_iter().chain(args.iter().cloned()).collect();
+        self.on_a_copy(at, true, |core| {
+            let code = core.repo.hand_over(Some(&core.layers[at]), "restore", &args)?;
+            let files = read_files(&core.repo, &core.layers[at])?;
+            let before = &core.layers[at].files;
+            let hidden: HashSet<&String> = before.hidden.iter().collect();
+            let own: HashSet<&String> = before.owned().collect();
+            let pending: HashSet<&str> = files.conflicts.iter().map(|item| item.path.as_str()).collect();
+            let others = core.others(at);
+            let mut again = Vec::new();
+            for file in files.visible.iter().filter(|file| !pending.contains(file.as_str())) {
+                let theirs = core.main.conflicts(file) || others.conflicts(file) || hidden.contains(file);
+                if theirs || (!own.contains(file) && exists(&core.on_disk(file))?) {
+                    again.push(file.clone());
+                }
+            }
+            core.layers[at].files = files;
+            core.hide(at, &again)?;
+            Ok(code)
+        })
     }
 
     /// `git restore` writes without asking, and deletes what is in the way. It must not reach a path where there is
