@@ -128,7 +128,7 @@ function environment() {
     date: new Date().toISOString(), platform: process.platform, release: os.release(), arch: process.arch,
     cpu: os.cpus()[0]?.model, logicalCpus: os.availableParallelism(), totalMemoryBytes: os.totalmem(),
     node: process.version, gitExecutable: gitExe, fixtureVolume: path.parse(os.tmpdir()).root,
-    sources: ['src/core.ts', 'src/cli.ts', 'bin/git-layer', 'bin/git-layer.cmd', 'tests/helpers.ts', 'benchmarks/benchmark.ts'].map(file => {
+    sources: ['Cargo.toml', ...fs.readdirSync(path.join(projectRoot, 'src')).map(file => `src/${file}`), 'tests/helpers.ts', 'benchmarks/benchmark.ts'].map(file => {
       const bytes = fs.readFileSync(path.join(projectRoot, file));
       return { file, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
     }),
