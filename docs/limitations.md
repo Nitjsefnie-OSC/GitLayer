@@ -21,8 +21,8 @@ To regular Git, the files of a layer are ignored files, and **Git overwrites or 
 - The hook needs a Git that reads hooks from its configuration. It was checked with 2.56. An older Git ignores it, and hidden files come back with `git layer on`.
 - `git worktree list` shows the layers that are on.
 - All the worktrees of a repository share the ignore rules. A path of a layer that is on in one of them is ignored in all.
-- `git layer restore` refuses to write where there is a file that is not the layer's, and options of `git restore` that it does not know.
-- An update stops when a hidden file has a staged change. The message says how to continue.
+- `git layer restore` refuses to write where there is a file or folder that is not the layer's, and options of `git restore` that it does not know.
+- An update stops when a hidden file has a staged change, or when something of yours is where one of the layer's files was. The message says how to continue.
 - With more than 1,000 layer files, `core.untrackedCache=true` is written to the repository's configuration and stays there.
 - The paths of `git layer add` are literal, without globs.
 
