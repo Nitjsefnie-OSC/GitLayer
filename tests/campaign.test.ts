@@ -31,19 +31,22 @@ async function held(f: Fixture, path: string, run: () => void): Promise<void> {
   }
 }
 
-test('a branch that moves under pending edits does not turn them into the undoing of the new commits', () => inRepo(f => {
-  seed(f, 'ai', { 'a.md': 'one\n', 'notes.md': '1\n2\n3\n' });
-  f.write('notes.md', '1\n2\n3\nmine\n');
-  f.layer(['status']);
-  // `git pull origin layer/ai:layer/ai` moves a branch that is in use, which `git fetch` refuses to do.
+/** `git pull origin layer/ai:layer/ai` moves a branch that is in use, which `git fetch` refuses to do. */
+function pull(f: Fixture, files: Record<string, string>): void {
   const tree = join(dirname(f.root), 'colleague');
   f.git(['worktree', 'add', '--detach', tree, 'layer/ai']);
-  writeFileSync(join(tree, 'a.md'), 'theirs\n');
-  writeFileSync(join(tree, 'new.md'), 'theirs\n');
+  for (const [path, text] of Object.entries(files)) writeFileSync(join(tree, path), text);
   f.git(['add', '.'], { cwd: tree });
   f.git(['commit', '-m', 'colleague'], { cwd: tree });
   f.git(['update-ref', 'refs/heads/layer/ai', f.git(['rev-parse', 'HEAD'], { cwd: tree }).trim()]);
   f.git(['worktree', 'remove', tree]);
+}
+
+test('a branch that moves under pending edits does not turn them into the undoing of the new commits', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n', 'notes.md': '1\n2\n3\n' });
+  f.write('notes.md', '1\n2\n3\nmine\n');
+  f.layer(['status']);
+  pull(f, { 'a.md': 'theirs\n', 'new.md': 'theirs\n' });
   const before = state(f, 'ai');
   assert.deepEqual([before.outdated, before.staged, paths(before.modified)], [true, [], ['notes.md']]);
   assert.match(f.layer(['commit', 'ai', '-am', 'mine'], { ok: false }).stderr, /has new commits; run git layer on ai/);
@@ -160,7 +163,7 @@ test('an update that stopped halfway leaves alone the files of the branch select
   seed(f, 'ai', { 'a.md': 'one\n', 'notes.md': '1\n2\n3\n' });
   elsewhere(f, 'ai', { 'a.md': 'theirs\n', 'notes.md': 'one\n2\n3\n' });
   f.write('notes.md', '1\n2\n3\nmine\n');
-  stopAt(f, 'checkout -q --detach', ['on', 'ai']);
+  stopAt(f, 'checkout', ['on', 'ai']);
   f.git(['switch', 'other']);
   f.write('a.md', 'other, edited\n');
   f.layer(['on', 'ai'], { ok: false });
@@ -196,10 +199,10 @@ test('a layer whose branch was deleted is not turned off until the branch is bac
 
 test('an update keeps the staged version that was different from the file', () => inRepo(f => {
   seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'b\n' });
-  elsewhere(f, 'ai', { 'b.md': 'theirs\n' });
   f.write('a.md', 'staged\n');
   f.layer(['add', 'ai', 'a.md']);
   f.write('a.md', 'on disk\n');
+  pull(f, { 'a.md': 'one\n', 'b.md': 'theirs\n', 'c.md': 'theirs\n' });
   f.write('b.md', 'theirs\n');
   const update = f.layer(['on', 'ai']);
   assert.deepEqual([f.read('a.md'), f.read('b.md')], ['on disk\n', 'theirs\n']);
