@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
 
 use crate::files::{self, PathSet, Stamp, absolute, exists, fold, join, look, place, stamp};
 use crate::git::{Repo, both, each, joined, running};
@@ -612,6 +613,18 @@ fn is_committing(layer: &ActiveLayer) -> Result<bool> {
     Ok(files::read_text(&join(&layer.admin, "layer-commit"))?.is_some_and(|text| running(owner_of(&text))))
 }
 
+/// The last commit that `git commit` made in this context after this point of its log, wherever the branch is now.
+fn committed(layer: &ActiveLayer, from: usize) -> Result<Option<String>> {
+    let log = files::read(&join(&layer.admin, "logs/HEAD"))?.unwrap_or_default();
+    let log = String::from_utf8_lossy(log.get(from..).unwrap_or_default());
+    // <old> <new> <who and when>\t<message>
+    let made = |line: &str| {
+        let (ids, message) = line.split_once('\t')?;
+        if message.starts_with("commit") { ids.split(' ').nth(1).map(str::to_owned) } else { None }
+    };
+    Ok(log.lines().rev().find_map(made))
+}
+
 /// The files of every layer as they are on disk now. Nothing when one of them cannot be read.
 fn read_again(repo: &Repo, stubs: &[Stub]) -> Option<Vec<ActiveLayer>> {
     let read = |stub: &Stub| -> Result<Option<ActiveLayer>> {
@@ -851,20 +864,38 @@ impl GitLayer {
         files::remove(&self.state_file(at, "layer-busy"))
     }
 
-    /// Removes files that an interrupted extraction wrote only in part. It applies only to content that is the exact
-    /// beginning of the committed version, so nothing that is not already in Git can be deleted.
-    fn drop_partial(&self, at: usize, commit: &str, candidates: &[String]) -> Result<Vec<String>> {
+    /// Removes files that an interruption left written only in part, and returns the other ones. The content has to be the exact
+    /// beginning of the version of this commit. The user can also have a file like that, so the time counts too: Git wrote it
+    /// after it started, and right after the last of the `whole` ones.
+    fn drop_partial<'a>(
+        &self,
+        at: usize,
+        commit: &str,
+        started: Option<SystemTime>,
+        whole: impl Iterator<Item = &'a String>,
+        candidates: &[String],
+    ) -> Result<Vec<String>> {
+        let Some(started) = started.filter(|_| !candidates.is_empty()) else { return Ok(candidates.to_vec()) };
+        let mut last = started;
+        for file in whole {
+            last = files::written(&self.on_disk(file))?.map_or(last, |time| last.max(time));
+        }
         let mut kept = Vec::new();
         for file in candidates {
             let target = self.on_disk(file);
             let mut partial = false;
-            if look(&target)?.is_some_and(|found| found.is_file()) {
+            if files::written(&target)?.is_some_and(|time| time >= started && time <= last + Duration::from_secs(2)) {
                 let whole = self.repo.git(["cat-file", "--filters", &format!("{commit}:{file}")]).layer(&self.layers[at]).attempt()?;
                 partial = whole.ok() && files::read(&target)?.is_some_and(|content| content.len() < whole.bytes.len() && whole.bytes.starts_with(&content));
             }
             if partial { files::remove(&target)? } else { kept.push(file.clone()) }
         }
         Ok(kept)
+    }
+
+    /// When Git created the context of this layer. It never writes this file again.
+    fn created(&self, at: usize) -> Result<Option<SystemTime>> {
+        files::written(&self.state_file(at, "commondir"))
     }
 
     /// Remembers the last move of the regular HEAD that this layer has seen.
@@ -885,11 +916,52 @@ impl GitLayer {
 
     fn deleted(&self, at: usize) -> String {
         let ActiveLayer { name, head, .. } = &self.layers[at];
+        // An update that stopped halfway was going to a newer one: <process>\n<old> <new> update
+        let marker = files::read_text(&self.state_file(at, "layer-busy")).ok().flatten().unwrap_or_default();
+        let head = marker.split(['\n', ' ']).nth(2).unwrap_or(head);
         format!("Branch layer/{name} no longer exists. To bring it back with what this layer has: git branch layer/{name} {head}")
     }
 
     fn outdated(&self, at: usize) -> bool {
         self.tips.get(&self.layers[at].name) != Some(&self.layers[at].head)
+    }
+
+    /// Interrupted, and nobody is finishing it. Without a move that the layer has seen, old ones would look new.
+    fn abandoned(&self, at: usize) -> Result<bool> {
+        let marker = files::read_text(&self.state_file(at, "layer-busy"))?;
+        let seen = files::read_text(&self.state_file(at, "layer-head"))?;
+        Ok(marker.is_some_and(|text| !running(owner_of(&text))) && seen.is_some_and(|event| !event.is_empty()))
+    }
+
+    /// When only `git layer commit` dies, `git commit` can still be waiting for the message, and then it commits outside the
+    /// branch. The commit goes to the branch if nobody moved it. If somebody did, Git would have refused: the changes go back
+    /// to the index.
+    fn rejoin(&mut self, at: usize) -> Result<()> {
+        let layer = &self.layers[at];
+        let marker = join(&layer.admin, "layer-base");
+        let Some(base) = files::read_text(&marker)?.filter(|base| !base.is_empty() && !layer.attached && *base != layer.head) else { return Ok(()) };
+        if is_committing(layer)? || committed(layer, 0)?.as_ref() != Some(&layer.head) {
+            return Ok(());
+        }
+        let (name, head) = (layer.name.clone(), layer.head.clone());
+        let Some(tip) = self.tips.get(&name).cloned() else { return Ok(()) };
+        let branch = format!("refs/heads/layer/{name}");
+        if tip == head || (tip == base && self.repo.git(["update-ref", &branch, &head, &base]).attempt()?.ok()) {
+            self.tips.insert(name, head.clone());
+            return files::write(&marker, &head);
+        }
+        mark_reserved(layer, true)?;
+        self.repo.git(["update-ref", "--no-deref", "HEAD", &base]).layer(layer).run()?;
+        self.layers[at].head = base;
+        self.layers[at].files = read_files(&self.repo, &self.layers[at])?;
+        Ok(())
+    }
+
+    /// HEAD is at this commit now. After a commit that died, `layer-base` always says where GitLayer left it.
+    fn stay_at(&mut self, at: usize, commit: &str) -> Result<()> {
+        (self.layers[at].head, self.layers[at].attached) = (commit.to_owned(), false);
+        let base = self.state_file(at, "layer-base");
+        if exists(&base)? { files::write(&base, commit) } else { Ok(()) }
     }
 
     /// Regular Git is in charge: adjusts the layers to what `git switch`, `git add` and others did.
@@ -904,13 +976,17 @@ impl GitLayer {
         }
         let mut at = 0;
         while at < self.layers.len() {
-            if !self.layers[at].here || self.busy(at)? {
+            let busy = self.busy(at)?;
+            if !self.layers[at].here || (busy && !self.abandoned(at)?) {
                 at += 1;
                 continue;
             }
             let name = self.layers[at].name.clone();
             let branch = format!("layer/{name}");
             let arrived = format!(" to {branch}");
+            if !busy && !self.repo.read_only {
+                self.rejoin(at)?;
+            }
             let (moves, certain) = self.moves(at)?;
             let moved = !moves.is_empty();
             let visited = |event: &HeadEvent| event.subject.starts_with("checkout: moving from ") && event.subject.ends_with(&arrived);
@@ -919,6 +995,10 @@ impl GitLayer {
                 self.forget(at)?;
                 self.reports.push(SwitchReport { name, branch: self.branch.clone(), selected: true, hidden: vec![], back: vec![] });
                 changed = true;
+                continue;
+            }
+            if busy {
+                at += 1;
                 continue;
             }
             // Git cannot hide a file in conflict; it stays pending until the user resolves it.
@@ -1111,7 +1191,7 @@ impl GitLayer {
                 break;
             }
             self.unwatched = written.err;
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(50));
         }
         Ok(())
     }
@@ -1219,11 +1299,12 @@ impl GitLayer {
             } else if interrupted {
                 let marker = files::read_text(&self.state_file(at, "layer-busy"))?.unwrap_or_default();
                 let task = marker.split_once('\n').map_or("update", |(_, task)| task);
+                let lock = files::written(&self.state_file(at, "index.lock"))?;
                 self.begin(at, task)?;
                 if let [old, tip, _] = task.split(' ').collect::<Vec<_>>()[..]
                     && exists(&self.state_file(at, "layer-index"))?
                 {
-                    self.go_back(at, old, tip)?;
+                    self.go_back(at, old, tip, lock)?;
                 }
                 self.give_way(at)?;
             }
@@ -1334,7 +1415,7 @@ impl GitLayer {
         if resumed {
             let equal: HashSet<&String> = same.iter().collect();
             let different: Vec<String> = present.into_iter().filter(|file| !equal.contains(file)).collect();
-            let kept: HashSet<String> = self.drop_partial(at, "HEAD", &different)?.into_iter().collect();
+            let kept: HashSet<String> = self.drop_partial(at, "HEAD", self.created(at)?, same.iter(), &different)?.into_iter().collect();
             partial = different.into_iter().filter(|file| !kept.contains(file)).collect();
         }
         self.bring_back(at, &partial, &same)?;
@@ -1349,7 +1430,7 @@ impl GitLayer {
                 return Ok(());
             }
             // Another Git command, such as a status, has the index for an instant.
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(100));
         }
         let name = &self.layers[at].name;
         fail(format!("Another Git command is using layer {name}. When it ends, run git layer on {name} again."))
@@ -1582,12 +1663,15 @@ impl GitLayer {
         let visible: HashSet<String> = self.layers[at].files.visible.iter().cloned().collect();
         let moved = self.repo.git(["checkout", "-q", "--detach", "--no-overwrite-ignore", tip]).layer(&self.layers[at]).attempt()?;
         let mut error = explained(&moved.err);
-        if moved.ok() {
-            (self.layers[at].head, self.layers[at].attached) = (tip.to_owned(), false);
+        // A hook of the project that fails gives its code to a checkout that did everything.
+        let arrived = moved.ok() || self.repo.git(["rev-parse", "HEAD"]).layer(&self.layers[at]).attempt()?.line() == tip;
+        let mut lock = None;
+        if arrived {
             self.layers[at].files = read_files(&self.repo, &self.layers[at])?;
             // Git moves on even when it cannot write or delete a file, and only complains.
             let failed = if moved.err.is_empty() { Vec::new() } else { self.unwritten(at, &old, &visible)? };
             if failed.is_empty() {
+                self.stay_at(at, tip)?;
                 self.sync_exclude()?;
                 files::remove(&kept)?;
                 return Ok(Step::Done);
@@ -1597,34 +1681,49 @@ impl GitLayer {
             // Another Git command has the index, and this one did not start.
             files::remove(&kept)?;
             return Ok(Step::Failed(error));
-        } else if exists(&self.state_file(at, "index.lock"))? {
-            // Somebody ended Git in the middle.
-            files::remove(&self.state_file(at, "index.lock"))?;
-        } else if moved.code == 1 {
-            // Git refuses before touching anything.
-            files::remove(&kept)?;
-            return Ok(Step::Refused(error));
+        } else {
+            lock = self.left_lock(at)?;
+            if lock.is_some() {
+                files::remove(&self.state_file(at, "index.lock"))?;
+            } else if moved.code == 1 {
+                // Git refuses before touching anything.
+                files::remove(&kept)?;
+                return Ok(Step::Refused(error));
+            }
         }
-        self.go_back(at, &old, tip)?;
+        self.go_back(at, &old, tip, lock)?;
         Ok(Step::Failed(format!("{error}\nLayer {name} was not updated. When that is solved, run git layer on {name} again.")))
     }
 
-    /// Takes the layer back to the commit where it was before an update, with the edits that are in the files.
-    fn go_back(&mut self, at: usize, old: &str, tip: &str) -> Result<()> {
+    /// When Git created the lock of the index, if somebody ended it in the middle. Other commands have it only for an instant.
+    fn left_lock(&self, at: usize) -> Result<Option<SystemTime>> {
+        let lock = self.state_file(at, "index.lock");
+        for _ in 0..10 {
+            if !exists(&lock)? {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        files::written(&lock)
+    }
+
+    /// Takes the layer back to the commit where it was before an update, with the edits that are in the files. `lock` is when Git
+    /// started, if it died writing them.
+    fn go_back(&mut self, at: usize, old: &str, tip: &str, lock: Option<SystemTime>) -> Result<()> {
         let (kept, copy) = (self.state_file(at, "layer-index"), self.index_copy(at));
         files::duplicate(&kept, &copy)?;
         files::take_place(&copy, &self.state_file(at, "index"))?;
         self.repo.git(["update-ref", "--no-deref", "HEAD", old]).layer(&self.layers[at]).run()?;
-        (self.layers[at].head, self.layers[at].attached) = (old.to_owned(), false);
+        self.stay_at(at, old)?;
         self.layers[at].files = read_files(&self.repo, &self.layers[at])?;
-        self.undo_partial(at, tip)?;
+        self.undo_partial(at, tip, lock)?;
         self.sync_exclude()?;
         files::remove(&kept)
     }
 
     /// An update that stopped halfway left files deleted, or already with the new content. Git does not start over an edit, so
     /// what the user had in them is in the stash. Taken for edits, they would end in a conflict that nobody made.
-    fn undo_partial(&mut self, at: usize, tip: &str) -> Result<()> {
+    fn undo_partial(&mut self, at: usize, tip: &str, lock: Option<SystemTime>) -> Result<()> {
         let layer = &self.layers[at];
         let updated = self.repo.git(["diff-tree", "-r", "--name-status", "--no-renames", "-z", &layer.head, tip]).layer(layer).run()?.list();
         let others = self.others(at);
@@ -1644,26 +1743,32 @@ impl GitLayer {
         added.retain(|file| !blocked.conflicts(file));
         let (unsure, mut added): (Vec<String>, Vec<String>) = self.present(&added)?.into_iter().partition(|file| different.contains(file));
         added.retain(|file| look(&self.on_disk(file)).is_ok_and(|found| found.is_some_and(|found| found.is_file())));
-        let kept: HashSet<String> = self.drop_partial(at, tip, &unsure)?.into_iter().collect();
+        let whole: Vec<String> = updated.keys().filter(|file| !different.contains(**file)).map(|file| (*file).to_owned()).collect();
+        let whole = self.present(&whole)?;
+        let kept: HashSet<String> = self.drop_partial(at, tip, lock, whole.iter(), &unsure)?.into_iter().collect();
         for file in &added {
             files::remove(&self.on_disk(file))?;
         }
-        for file in added.iter().chain(unsure.iter().filter(|file| !kept.contains(*file))) {
+        added.extend(unsure.into_iter().filter(|file| !kept.contains(file)));
+        for file in &added {
             files::remove_empty_folders(&self.repo.root, file);
         }
-        let mut touched: Vec<String> =
-            self.changes(at)?.modified.into_iter().map(|item| item.path).filter(|file| updated.contains_key(file.as_str())).collect();
+        // On Windows, a file that the update did not touch can have the name of an added one in other capitals.
+        let removed = PathSet::new(&added);
+        let mut touched: Vec<String> = self.changes(at)?.modified.into_iter().map(|item| item.path).collect();
+        touched.retain(|file| updated.contains_key(file.as_str()) || removed.conflicts(file));
         let blocked = PathSet::new(&blocked_folders(&self.repo, &touched)?);
         touched.retain(|file| !blocked.conflicts(file));
-        let unsure: Vec<String> = touched.iter().filter(|file| updated.get(file.as_str()) != Some(&"D") && different.contains(*file)).cloned().collect();
-        self.drop_partial(at, tip, &unsure)?;
+        let changed = |file: &&String| updated.get(file.as_str()).is_some_and(|status| *status != "D");
+        let unsure: Vec<String> = touched.iter().filter(|file| changed(file) && different.contains(*file)).cloned().collect();
+        self.drop_partial(at, tip, lock, whole.iter(), &unsure)?;
         let mut gone = HashSet::new();
         for file in &touched {
             if !exists(&self.on_disk(file))? {
                 gone.insert(file.clone());
             }
         }
-        touched.retain(|file| gone.contains(file) || (updated.get(file.as_str()) != Some(&"D") && !different.contains(file)));
+        touched.retain(|file| gone.contains(file) || (changed(&file) && !different.contains(file)));
         if touched.is_empty() || self.repo.git(["checkout-index", "-f", "-z", "--stdin"]).layer(&self.layers[at]).input(joined(&touched)).attempt()?.ok() {
             return Ok(());
         }
@@ -1972,7 +2077,9 @@ impl GitLayer {
         if resumed {
             // After an interruption, missing or partial files are expected; edited content still blocks.
             let present: Vec<String> = changes.modified.into_iter().filter(|item| item.status != 'D').map(|item| item.path).collect();
-            let pending = self.drop_partial(at, "HEAD", &present)?;
+            let left: HashSet<&String> = present.iter().collect();
+            let whole = self.layers[at].files.visible.iter().filter(|file| !left.contains(file));
+            let pending = self.drop_partial(at, "HEAD", self.created(at)?, whole, &present)?;
             if !pending.is_empty() {
                 return fail(format!(
                     "An operation on {name} was interrupted and some files differ from the commit: {}. Run git layer on {name}; they will be kept.",
@@ -2232,12 +2339,18 @@ impl GitLayer {
         // HEAD points at the branch only during the commit. If this dies, `layer-base` says of which commit the files are.
         let base = self.state_file(at, "layer-base");
         files::write(&base, &self.layers[at].head)?;
+        let log = files::read(&self.state_file(at, "logs/HEAD"))?;
         self.repo.git(["symbolic-ref", "HEAD", &format!("refs/heads/layer/{name}")]).layer(&self.layers[at]).run()?;
         mark_reserved(&self.layers[at], false)?;
         let code =
             self.repo.hand_over(Some(&self.layers[at]), &[format!("core.excludesFile={ignore}"), format!("clean.requireForce={no_clean}")], "commit", args)?;
-        // Without a commit, HEAD can be what somebody else brought to the branch meanwhile.
-        let head = if code == 0 { self.repo.git(["rev-parse", "HEAD"]).layer(&self.layers[at]).run()?.line() } else { self.layers[at].head.clone() };
+        // HEAD is the branch, and somebody else can have moved it since.
+        let made = if code == 0 { committed(&self.layers[at], log.as_ref().map_or(0, Vec::len))? } else { None };
+        let head = match made {
+            Some(commit) => commit,
+            None if code == 0 && log.is_none() => self.repo.git(["rev-parse", "HEAD"]).layer(&self.layers[at]).run()?.line(),
+            None => self.layers[at].head.clone(),
+        };
         files::write(&base, &head)?;
         mark_reserved(&self.layers[at], true)?;
         self.repo.git(["update-ref", "--no-deref", "HEAD", &head]).layer(&self.layers[at]).run()?;

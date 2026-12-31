@@ -193,6 +193,11 @@ pub fn exists(path: &str) -> Result<bool> {
     Ok(look(path)?.is_some())
 }
 
+/// When this file was written. Nothing for a folder or a link.
+pub fn written(path: &str) -> Result<Option<SystemTime>> {
+    Ok(look(path)?.filter(Metadata::is_file).and_then(|found| found.modified().ok()))
+}
+
 pub fn read(path: &str) -> Result<Option<Vec<u8>>> {
     found(path, fs::read(disk(path)))
 }
