@@ -1096,3 +1096,126 @@ test('off does not suggest a command that deletes a new file', () => inRepo(f =>
   f.layer(['restore', 'ai', '--staged', 'plan.md']);
   assert.equal(f.read('plan.md'), 'draft\n');
 }));
+
+/** A layer with a file that Git always shows as changed: its line endings in the commit are not the ones that the attributes
+ *  of the project ask for. And an update for another file, whose place the project took. */
+function seemsChanged(f: Fixture): void {
+  f.write('.gitattributes', '*.sh text eol=lf\n');
+  f.git(['add', '.']);
+  f.git(['commit', '-m', 'attributes']);
+  f.layer(['create', 'ai']);
+  f.git(['switch', 'layer/ai']);
+  for (const [path, text] of [['w.sh', 'one\r\ntwo\r\n'], ['a.md', 'a\n'], ['shared.md', 's\n']] as const) f.write(path, text);
+  f.git(['add', '.']);
+  f.git(['commit', '-m', 'from the branch']);
+  f.git(['switch', 'main']);
+  f.layer(['on', 'ai']);
+  f.git(['add', '-f', 'shared.md']);
+  f.git(['commit', '-m', 'shared is of the project now']);
+  f.layer(['status']);
+  pull(f, { 'shared.md': 'theirs\n' });
+}
+for (const edit of [true, false]) {
+  test(`a file that only seems changed does not hold an update back${edit ? ', nor the edits in the stash' : ''}`, () => inRepo(f => {
+    seemsChanged(f);
+    if (edit) f.write('a.md', 'a\nmine\n');
+    for (let i = 0; i < 2; i++) f.layer(['on', 'ai']);
+    assert.deepEqual([f.read('a.md'), f.read('w.sh'), f.read('shared.md')], [edit ? 'a\nmine\n' : 'a\n', 'one\r\ntwo\r\n', 's\n']);
+    const { outdated, interrupted, inStash, hidden } = state(f, 'ai');
+    assert.deepEqual([outdated, interrupted, inStash, paths(hidden), f.git(['stash', 'list'])], [false, false, false, ['shared.md'], '']);
+  }));
+}
+
+/** A layer with a submodule in `vendor`, on. */
+function withSubmodule(f: Fixture): void {
+  f.layer(['create', 'ai']);
+  f.git(['switch', 'layer/ai']);
+  f.git(['init', '-q', 'vendor']);
+  f.write('vendor/lib.txt', 'lib\n');
+  f.git(['add', '.'], { cwd: join(f.root, 'vendor') });
+  f.git(['-c', 'user.name=GitLayer Lab', '-c', 'user.email=lab@example.invalid', 'commit', '-m', 'lib'], { cwd: join(f.root, 'vendor') });
+  f.write('a.md', 'one\n');
+  f.write('shared.md', 's\n');
+  f.git(['add', '.']);
+  f.git(['commit', '-m', 'submodule']);
+  f.git(['switch', 'main']);
+  f.layer(['on', 'ai']);
+}
+
+test('work inside a submodule does not hold an update or off back, and stays there', () => inRepo(f => {
+  withSubmodule(f);
+  f.git(['add', '-f', 'shared.md']);
+  f.git(['commit', '-m', 'shared is of the project now']);
+  f.write('vendor/lib.txt', 'lib\nmine\n');
+  f.write('a.md', 'one\nmine\n');
+  pull(f, { 'shared.md': 'theirs\n' });
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.read('a.md'), f.read('vendor/lib.txt'), f.git(['stash', 'list'])], ['one\nmine\n', 'lib\nmine\n', '']);
+  assert.deepEqual([state(f, 'ai').outdated, state(f, 'ai').modified], [false, [{ status: 'M', path: 'a.md' }]]);
+  f.layer(['restore', 'ai', 'a.md']);
+  f.layer(['off', 'ai']);
+  assert.deepEqual([state(f, 'ai').active, f.read('vendor/lib.txt')], [false, 'lib\nmine\n']);
+}));
+
+test('off with a submodule does not end while a file saved at that instant is there', () => inRepo(f => {
+  withSubmodule(f);
+  const script = join(dirname(f.root), 'home', windows ? 'save.cmd' : 'save.sh');
+  writeFileSync(script, windows
+    ? `@echo off\r\necho %* | findstr /C:"sparse-checkout reapply" >nul || goto run\r\necho saved>> "${join(f.root, 'a.md')}"\r\n:run\r\n"${gitExe}" %*\r\n`
+    : `#!/bin/sh\ncase "$*" in *"sparse-checkout reapply"*) echo saved >> "${join(f.root, 'a.md')}";; esac\nexec "${gitExe}" "$@"\n`, { mode: 0o755 });
+  f.env.GIT_LAYER_GIT = script;
+  assert.match(f.layer(['off', 'ai'], { ok: false }).stderr, /was not fully deactivated/);
+  f.env.GIT_LAYER_GIT = gitExe;
+  assert.match(f.read('a.md'), /^one\nsaved/);
+  assert.equal(f.git(['status', '--porcelain', 'a.md']), '');
+}));
+
+test('an update that a filter would leave without files does not start', () => inRepo(f => {
+  const broken = join(dirname(f.root), 'home/broken').replaceAll('\\', '/');
+  f.git(['config', 'filter.big.clean', 'cat']);
+  f.git(['config', 'filter.big.smudge', `test ! -e "${broken}" && cat`]);
+  f.git(['config', 'filter.big.required', 'true']);
+  f.write('.gitattributes', '*.bin filter=big\n');
+  f.git(['add', '.']);
+  f.git(['commit', '-m', 'filter']);
+  seed(f, 'ai', { 'm.bin': 'one\n', 'a.md': 'one\n', 'shared.md': 's\n' });
+  f.git(['add', '-f', 'shared.md']);
+  f.git(['commit', '-m', 'shared is of the project now']);
+  f.write('a.md', 'one\nmine\n');
+  pull(f, { 'm.bin': 'two\n', 'shared.md': 'theirs\n' });
+  writeFileSync(broken, '');
+  assert.match(f.layer(['on', 'ai'], { ok: false }).stderr, /a filter of the project failed for m\.bin/);
+  assert.deepEqual([f.read('m.bin'), f.read('a.md'), f.git(['stash', 'list'])], ['one\n', 'one\nmine\n', '']);
+  rmSync(broken);
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.read('m.bin'), f.read('a.md'), f.git(['stash', 'list'])], ['two\n', 'one\nmine\n', '']);
+}));
+
+test('a commit says where the work is that a hook replaced with an old entry of the stash', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  f.write('app/base.txt', 'an older idea\n');
+  f.git(['stash', 'push']);
+  f.write('app/base.txt', 'the work of today\n');
+  f.write('a.md', 'two\n');
+  f.layer(['add', 'ai', 'a.md']);
+  hook(f, 'git stash push --keep-index; git stash pop; exit 0');
+  const copy = /app\/base\.txt changed during the commit[^]*?git cat-file blob ([0-9a-f]+)/.exec(f.layer(['commit', 'ai', '-m', 'two'], { ok: false }).stderr)?.[1];
+  assert.ok(copy);
+  assert.equal(f.git(['cat-file', 'blob', copy]), 'the work of today\n');
+}));
+
+test('edits wait when a file has other capitals and another content after an update', { skip: !windows }, () => inRepo(f => {
+  const lines = (from: number): string => Array.from({ length: 20 }, (_, i) => `${from + i}\n`).join('');
+  seed(f, 'ai', { 'a.md': lines(1) });
+  f.write('a.md', `mine\n${lines(1)}`);
+  const tree = join(dirname(f.root), 'colleague');
+  f.git(['worktree', 'add', '--detach', tree, 'layer/ai']);
+  f.git(['mv', 'a.md', 'A.md'], { cwd: tree });
+  writeFileSync(join(tree, 'A.md'), lines(100));
+  f.git(['commit', '-am', 'capitals'], { cwd: tree });
+  f.git(['update-ref', 'refs/heads/layer/ai', f.git(['rev-parse', 'HEAD'], { cwd: tree }).trim()]);
+  f.git(['worktree', 'remove', tree]);
+  f.layer(['on', 'ai'], { ok: false });
+  assert.deepEqual([f.read('A.md'), state(f, 'ai').inStash, state(f, 'ai').conflicts], [lines(100), true, []]);
+  assert.equal(f.git(['show', 'stash@{0}:a.md']), `mine\n${lines(1)}`);
+}));
