@@ -1,0 +1,6 @@
+# This repository uses its own layers. Git ignores their files here, and search tools would too.
+!/AGENTS.md
+!/.claude/
+!/.claude/**
+!/tests/**
+!/benchmarks/**

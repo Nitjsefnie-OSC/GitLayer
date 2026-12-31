@@ -1,0 +1,37 @@
+# GitLayer on GitHub
+
+A script for Violentmonkey, Tampermonkey and similar managers. It **only shows** layers: it never creates, changes, commits or deletes anything, and adds no button that does.
+
+It asks for no login or token. It uses the session already open in your browser, so it also works in the private repositories you have access to. Its requests only read, and only go to `github.com`.
+
+## Install
+
+1. Install [Violentmonkey](https://violentmonkey.github.io/) or [Tampermonkey](https://www.tampermonkey.net/). On a phone, use a browser that accepts extensions, such as Firefox for Android.
+2. **[Click here to install the script](https://raw.githubusercontent.com/rabrunos/GitLayer/main/integrations/browser-script/gitlayer.user.js)** and confirm in the window that opens.
+
+The manager updates the script by itself from the same address. To update right away, use **Check for updates** in the settings of the script.
+
+## What changes on the page
+
+- **Pull request notices:** "had recent pushes / Compare & pull request" goes away when the branch is a layer. It stays for the other branches.
+- **Names:** `layer/ai` appears as the layers icon and `ai`, in the branch menu and in the lists.
+- **Layers button:** between Branches and Tags. Check a layer in it and its files appear together with the branch's, marked with the layers icon, in the file list and in the tree at the side. Only what you see changes. Clicking a name opens the layer by itself.
+- **Files of a layer:** open like any other file, with the branch and its layers still around them.
+- **A layer's own page:** the "commits ahead/behind" comparison, "Contribute" and the "Add a README" invitation go away. The Layers button becomes a link to the list of layers.
+- **Branches:** layers have a section of their own, with the same columns and buttons as the others, and an entry in the side menu. They no longer count as branches.
+
+Nothing changes in a repository without `layer/...` branches.
+
+## Settings
+
+Click **Layers** and then the gear. Each of these can be turned off: hiding notices, the icon instead of `layer/`, keeping layers apart from branches, and hiding the comparison on a layer's page.
+
+The settings and the layers you checked are kept by the browser, in the site's own storage. Updating the script does not touch them; clearing GitHub's site data does.
+
+## Limits
+
+- When the branch already has a file with the same path, the branch's file is the one shown, as in `git layer on`. Between layers, the one checked first wins.
+- A folder that exists in both the branch and the layer has no icon; the layer's files are marked inside it.
+- "Go to file" still searches only the branch.
+- GitHub changes its site without notice. If a part is not found, that part stops appearing and the rest of the page stays normal.
+- GitHub only. There is no GitLab support yet.
