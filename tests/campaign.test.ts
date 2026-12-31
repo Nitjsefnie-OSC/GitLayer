@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { branch, elsewhere, fixture, gitExe, inRepo, paths, rules, seed, state, stopAt, type Fixture } from './helpers.ts';
+import { branch, elsewhere, fixture, gitExe, inRepo, paths, pull, rules, seed, state, stopAt, type Fixture } from './helpers.ts';
 
 // Situations found by using GitLayer as people do, in many real scenarios.
 
@@ -29,17 +29,6 @@ async function held(f: Fixture, path: string, run: () => void): Promise<void> {
     await closed;
     rmSync(ready, { force: true });
   }
-}
-
-/** `git pull origin layer/ai:layer/ai` moves a branch that is in use, which `git fetch` refuses to do. */
-function pull(f: Fixture, files: Record<string, string>): void {
-  const tree = join(dirname(f.root), 'colleague');
-  f.git(['worktree', 'add', '--detach', tree, 'layer/ai']);
-  for (const [path, text] of Object.entries(files)) writeFileSync(join(tree, path), text);
-  f.git(['add', '.'], { cwd: tree });
-  f.git(['commit', '-m', 'colleague'], { cwd: tree });
-  f.git(['update-ref', 'refs/heads/layer/ai', f.git(['rev-parse', 'HEAD'], { cwd: tree }).trim()]);
-  f.git(['worktree', 'remove', tree]);
 }
 
 test('a branch that moves under pending edits does not turn them into the undoing of the new commits', () => inRepo(f => {
@@ -109,20 +98,21 @@ function hookAndLayer(f: Fixture, script: string): void {
   assert.deepEqual([f.read('app/base.txt'), f.read('app/new.txt'), f.git(['stash', 'list'])], ['edited\n', 'new\n', '']);
 }
 test('a commit hook that adds everything does not put the project in the layer', () => inRepo(f => hookAndLayer(f, 'git add -A')));
-test('a commit hook that puts new files aside does not take the project off the disk', () => inRepo(f => hookAndLayer(f, 'set -e\ngit stash push -q --keep-index --include-untracked\ntest -f app/base.txt\ngit stash pop -q')));
 
-test('a commit hook that cleans the folder does not delete the project', () => inRepo(f => {
+test('a commit hook that would take the project off the disk stops the commit', () => inRepo(f => {
   seed(f, 'ai', { 'a.md': 'one\n' });
   f.write('app/base.txt', 'edited\n');
   f.write('app/new.txt', 'new\n');
   f.write('a.md', 'two\n');
-  for (const option of ['-fdXq', '-fdq', '-fdxq']) {
-    hook(f, `git clean ${option}`);
+  for (const option of ['clean -fdXq', 'clean -fdq', 'clean -fdxq', 'stash push --keep-index --include-untracked']) {
+    hook(f, `git ${option}`);
     const refused = f.layer(['commit', 'ai', '-am', 'two'], { ok: false });
-    assert.match(refused.stderr, /git clean is not allowed in a hook of git layer commit/, option);
+    assert.match(refused.stderr, /a hook of git layer commit cannot run git clean or git stash -u/, option);
     assert.notEqual(refused.status, 0, option);
     assert.deepEqual([f.read('app/base.txt'), f.read('app/new.txt'), f.read('a.md')], ['edited\n', 'new\n', 'two\n'], option);
   }
+  f.layer(['commit', 'ai', '-am', 'two', '--no-verify']);
+  assert.deepEqual(f.files('layer/ai'), ['a.md']);
 }));
 
 test('what the user puts in a folder with the name of a file of the layer is seen by Git', () => inRepo(f => {

@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { branch, elsewhere, fixture, gitExe, inRepo, paths, rules, seed, state, stopAt, type Fixture } from './helpers.ts';
+import { branch, elsewhere, fixture, gitExe, inRepo, paths, pull, rules, seed, state, stopAt, type Fixture } from './helpers.ts';
 
 /** Something of the user (`mine`) is where the layer has a file (`theirs`): `place` is the path they both need. */
 function inThePlace(f: Fixture, place: string, theirs: string, mine: string): void {
@@ -360,8 +360,7 @@ test('an update that needs a hidden file with a staged change stops before touch
   f.write('notes.md', 'staged\n');
   f.layer(['add', 'ai', 'notes.md']);
   f.git(['switch', 'other']);
-  f.git(['-C', join(f.root, '.git/layers/ai'), 'update-ref', '--no-deref', 'HEAD', 'layer/ai']);
-  elsewhere(f, 'ai', { 'notes.md': 'two\n' });
+  pull(f, { 'notes.md': 'two\n' });
   f.write('a.md', 'edited\n');
   for (let times = 0; times < 2; times++) {
     const refused = f.layer(['on', 'ai'], { ok: false });
