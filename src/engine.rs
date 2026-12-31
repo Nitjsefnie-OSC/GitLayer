@@ -1754,18 +1754,21 @@ impl GitLayer {
                 None => false,
             };
             // Otherwise the marker stays, and another `on` gives them back.
-            if self.aside(&name)?.is_none() {
+            let waiting = self.aside(&name)?.is_some();
+            if !waiting {
                 self.finish(at)?;
             }
             if push.err.is_empty() {
                 return fail(format!("The update of {name} was interrupted; run git layer on {name} again."));
             }
-            let next = if untouched {
+            let next = if waiting {
+                format!(
+                    "Layer {name} was not updated, and edits of yours are in git stash. Close the program that has the files open and run git layer on {name} again to put them back."
+                )
+            } else if untouched {
                 format!(
                     "Layer {name} was not updated, and your edits are still in the files. Close the program that has them open and run git layer on {name} again."
                 )
-            } else if self.aside(&name)?.is_some() {
-                format!("Your edits are in git stash; run git layer on {name} again to put them back.")
             } else {
                 format!("Layer {name} was not updated.")
             };
