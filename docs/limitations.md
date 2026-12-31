@@ -34,7 +34,7 @@ It can also happen to files that are not the layer's:
 - With more than 1,000 layer files, `core.untrackedCache=true` is written to the repository's configuration and stays there.
 - The paths of `git layer add` are literal, without globs. Those of `git layer restore` and `commit` are Git's: `"[c].md"` also means `c.md`, and `":(literal)[c].md"` means only that file.
 - A file in a submodule belongs to that repository: use `git layer` inside its folder.
-- During `git layer commit`, the project's commit hooks see only the files of the layer, and the ones that a `!` rule in a `.gitignore` shows: a hook with `git add -A` puts those in the layer. `git clean` and `git stash -u` are refused there, because they would take the project off the disk; `--no-verify` commits without hooks.
+- During `git layer commit`, the project's commit hooks see only the files of the layer, and the ones that a `!` rule in a `.gitignore` shows: a hook with `git add -A` puts those in the layer. `git clean` and `git stash -u` are refused there, because they would take the project off the disk; `--no-verify` commits without hooks. The second one leaves an entry in your stash each time.
 - On Windows, a folder with accents renamed only in capitals, such as `ação` to `AÇÃO`, stops being ignored until the next `git layer add`.
 - Windows refuses paths over 260 characters unless `core.longpaths` is `true`.
 - Do not edit the block between `# >>> gitlayer` and `# <<< gitlayer` in `.git/info/exclude`: rules of yours inside it are removed.

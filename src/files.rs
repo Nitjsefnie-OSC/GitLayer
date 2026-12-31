@@ -209,6 +209,16 @@ pub fn remove(path: &str) -> Result<()> {
     found(path, fs::remove_file(disk(path))).map(|_| ())
 }
 
+/// The folders of this file that have nothing else.
+pub fn remove_empty_folders(root: &str, file: &str) {
+    for folder in folders(file) {
+        // The system refuses when there is something inside.
+        if fs::remove_dir(disk(&join(root, folder))).is_err() {
+            break;
+        }
+    }
+}
+
 pub fn create_folder(path: &str) -> Result<()> {
     done(path, fs::create_dir_all(disk(path)))
 }
