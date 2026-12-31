@@ -1751,8 +1751,15 @@ impl GitLayer {
     fn advance(&mut self, at: usize, tip: &str) -> Result<Step> {
         let old = self.layers[at].head.clone();
         let name = self.layers[at].name.clone();
+        let updated = self.repo.git(["diff-tree", "-r", "--name-only", "--no-renames", "-z", &old, tip]).layer(&self.layers[at]).run()?.list();
         self.begin(at, &format!("{old} {tip} update"))?;
         self.leave_links(at)?;
+        // To Git, a file with the date and the size that the layer's index has is the layer's, and an absent one leaves a free
+        // place. The branch can have either: it got the file from the layer, or the user deleted it there.
+        let (hidden, others, links) = (PathSet::new(&self.layers[at].files.hidden), self.others(at), PathSet::new(&self.links(&updated)?));
+        if updated.iter().any(|file| hidden.conflicts(file) || self.main.conflicts(file) || others.conflicts(file) || links.conflicts(file)) {
+            return Ok(Step::Refused(format!("Layer {name} was not updated: the new commits change files whose place is not the layer's now.")));
+        }
         // Until the end, whoever finds this copy goes back. It keeps the time of the index: with a new one, Git would not look at
         // the files that were edited in the same second.
         let (kept, copy) = (self.state_file(at, "layer-index"), self.index_copy(at));
@@ -2097,7 +2104,8 @@ impl GitLayer {
             && !self.in_the_way(at, edits)?
         {
             self.same_project(&name)?;
-            let applied = self.repo.git(["stash", "apply", "-q", edits]).layer(&self.layers[at]).attempt()?;
+            // With the index, Git refuses to merge. The user can have asked for it in the configuration.
+            let applied = self.repo.git_with(&["stash.index=false"], ["stash", "apply", "-q", edits]).layer(&self.layers[at]).attempt()?;
             self.layers[at].files = read_files(&self.repo, &self.layers[at])?;
             let merged = applied.ok() || !self.layers[at].files.conflicts.is_empty();
             // Stored before the original leaves, with a commit of its own: Git does not store the same one twice.
@@ -2132,14 +2140,18 @@ impl GitLayer {
             return Ok(true);
         }
         let (visible, hidden): (HashSet<&String>, HashSet<&String>) = (held.visible.iter().collect(), held.hidden.iter().collect());
-        let edited = self.repo.git(["diff", "--name-only", "--no-renames", "-z", &format!("{edits}^1"), edits]).run()?.list();
-        for file in &edited {
+        let edited = self.repo.git(["diff", "--name-status", "--no-renames", "-z", &format!("{edits}^1"), edits]).run()?.list();
+        // The update can have changed only the capitals of a name. On Windows it is the same file, and Git merges it.
+        let same = |file: &str| held.visible.iter().any(|name| fold(name) == fold(file));
+        let mut places = Vec::new();
+        for [status, file] in edited.as_chunks::<2>().0 {
             // Of a hidden file, only the index would get the edit.
-            if hidden.contains(file) || (!visible.contains(file) && exists(&self.on_disk(file))?) {
+            if hidden.contains(file) || (!visible.contains(file) && exists(&self.on_disk(file))? && (status == "A" || !same(file))) {
                 return Ok(true);
             }
+            places.push(file.clone());
         }
-        Ok(!blocked_folders(&self.repo, &edited)?.is_empty())
+        Ok(!blocked_folders(&self.repo, &places)?.is_empty())
     }
 
     fn copy_stash(&self, commit: &str, message: &str) -> Result<String> {
@@ -2174,6 +2186,9 @@ impl GitLayer {
         if updating {
             return fail(format!("An update of {name} was interrupted; run git layer on {name} to finish it."));
         }
+        if is_committing(&self.layers[at])? {
+            return fail(format!("Layer {name} is being committed. Finish that commit first: its editor may still be open."));
+        }
         // After a rename the commit is still in a layer.
         if !self.tips.contains_key(&name) && !self.tips.values().any(|tip| *tip == self.layers[at].head) {
             return fail(format!("{}\nTurning it off now would take away the last copy that is easy to find.", self.deleted(at)));
@@ -2184,6 +2199,7 @@ impl GitLayer {
             self.give_way(at)?;
         }
         let changes = self.changes(at)?;
+        let new: HashSet<String> = changes.staged.iter().filter(|item| item.status == 'A').map(|item| item.path.clone()).collect();
         if resumed {
             // After an interruption, missing or partial files are expected; edited content still blocks.
             let present: Vec<String> = changes.modified.into_iter().filter(|item| item.status != 'D').map(|item| item.path).collect();
@@ -2202,15 +2218,16 @@ impl GitLayer {
             if !self.layers[at].files.conflicts.is_empty() {
                 return fail(unresolved(&self.layers[at]));
             }
-            // Of a hidden file only the staged change is the layer's; what is on disk belongs to somebody else.
+            // Of a hidden file only the staged change is the layer's; what is on disk belongs to somebody else. And a new file has no
+            // other copy: with --worktree, Git deletes it.
             let hidden: HashSet<&String> = self.layers[at].files.hidden.iter().collect();
-            let staged: Vec<String> = pending.iter().filter(|file| hidden.contains(file)).cloned().collect();
+            let staged: Vec<String> = pending.iter().filter(|file| hidden.contains(file) || new.contains(*file)).cloned().collect();
             let (options, note) = if staged.len() == pending.len() {
                 ("--staged", String::new())
             } else if staged.is_empty() {
                 ("--staged --worktree", String::new())
             } else {
-                ("--staged --worktree", format!(" For the hidden ones, only --staged: {}.", preview(&staged)))
+                ("--staged --worktree", format!(" For these, only --staged: {}.", preview(&staged)))
             };
             return fail(format!(
                 "Layer {name} has uncommitted changes: {}. Commit them or discard them with git layer restore {name} {options} <paths>.{note}",
@@ -2242,9 +2259,19 @@ impl GitLayer {
             self.layers[at].files = read_files(&self.repo, &self.layers[at])?;
             let hidden: HashSet<&String> = self.layers[at].files.hidden.iter().collect();
             let left: Vec<String> = self.present(&before)?.into_iter().filter(|file| hidden.contains(file)).collect();
-            self.show(at, &left)?;
-            let name = &self.layers[at].name;
-            return fail(format!("{}\nLayer {name} was not fully deactivated; run git layer {again} {name} again.", explained(&result.err)));
+            let mut modules = Vec::new();
+            for file in &left {
+                if exists(&join(&self.on_disk(file), ".git"))? {
+                    modules.push(file.clone());
+                }
+            }
+            if modules.is_empty() || modules.len() < left.len() {
+                self.show(at, &left)?;
+                let name = &self.layers[at].name;
+                return fail(format!("{}\nLayer {name} was not fully deactivated; run git layer {again} {name} again.", explained(&result.err)));
+            }
+            // Like `git switch`, which leaves them there and only warns.
+            warn(&format!("The folder of a submodule stays on disk, because it is a repository of its own: {}.", preview(&modules)));
         }
         // The rules go away before the context. An interruption must not leave a rule without its file: the user may create
         // another one there, and Git would replace it without asking.
@@ -2285,28 +2312,42 @@ impl GitLayer {
         let ((changed, removed), untracked) = both(
             || {
                 both(
-                    || ask(&["diff-files", "--name-only", "-z", "--"]).layer(layer).run(),
+                    || ask(&["diff-files", "--name-status", "-z", "--"]).layer(layer).run(),
                     || ask(&["diff-index", "--cached", "--name-only", "--diff-filter=D", "-z", "HEAD", "--"]).layer(layer).run(),
                 )
             },
             || ask(&untracked_args).run(),
         );
         let others = self.others(at);
-        let mine = PathSet::new(layer.files.owned());
+        // A folder in the place of a file. With its name, Git would add everything inside, also what the project ignores.
+        let is_folder = |file: &str| -> Result<bool> {
+            let place = self.on_disk(file);
+            Ok(look(&place)?.is_some_and(|found| found.is_dir()) && !exists(&join(&place, ".git"))?)
+        };
         // Git lists a file in conflict more than once.
-        let mut own = Vec::new();
-        let mut once = HashSet::new();
-        for file in changed?.list() {
+        let (mut own, mut replaced) = (Vec::new(), Vec::new());
+        let (mut once, mut gone) = (HashSet::new(), HashSet::new());
+        for [status, file] in changed?.list().as_chunks::<2>().0 {
+            if status == "D" {
+                gone.insert(file.clone());
+                if is_folder(file)? {
+                    replaced.push(file.clone());
+                }
+            }
             if once.insert(file.clone()) {
-                own.push(file);
+                own.push(file.clone());
             }
         }
         for file in removed?.list() {
             let theirs = self.main.conflicts(&file) || others.conflicts(&file);
-            if !theirs && exists(&self.on_disk(&file))? && once.insert(file.clone()) {
-                own.push(file);
+            if !theirs && exists(&self.on_disk(&file))? && !is_folder(&file)? && once.insert(file.clone()) {
+                own.push(file.clone());
             }
+            gone.insert(file);
         }
+        // Where a file left, there can be a folder now, and the opposite. The same name is one of `own`.
+        let mine = PathSet::new(layer.files.owned().filter(|file| !gone.contains(*file)));
+        let left: HashSet<String> = gone.iter().map(|file| fold(file).into_owned()).collect();
         self.refuse_taken(at, |file| once.contains(file))?;
         // A path ending in a slash is another Git repository inside this one; it does not belong to the layer.
         let untracked = untracked?;
@@ -2314,7 +2355,8 @@ impl GitLayer {
         let free: Vec<String> = untracked
             .list()
             .into_iter()
-            .filter(|file| !file.ends_with('/') && !self.main.conflicts(file) && !others.conflicts(file) && !mine.conflicts(file))
+            .filter(|file| !file.ends_with('/') && !self.main.conflicts(file) && !others.conflicts(file))
+            .filter(|file| !mine.conflicts(file) && !left.contains(&*fold(file)))
             .collect();
         let selected = [own.as_slice(), free.as_slice()].concat();
         let mut empty = Vec::new();
@@ -2339,11 +2381,17 @@ impl GitLayer {
         self.show(at, &shown)?;
         // Many files go into one packfile instead of one loose object each.
         let config: &[&str] = if selected.len() > 100 { &["core.bigFileThreshold=1"] } else { &[] };
-        self.repo
-            .git_with(config, ["add", "-A", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"])
-            .layer(&self.layers[at])
-            .input(joined(&selected))
-            .run()?;
+        let named: Vec<String> = selected.iter().filter(|file| !replaced.contains(file)).cloned().collect();
+        if !named.is_empty() {
+            self.repo
+                .git_with(config, ["add", "-A", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"])
+                .layer(&self.layers[at])
+                .input(joined(&named))
+                .run()?;
+        }
+        if !replaced.is_empty() {
+            self.repo.git(["update-index", "--force-remove", "-z", "--stdin"]).layer(&self.layers[at]).input(joined(&replaced)).run()?;
+        }
         let layer = &self.layers[at];
         let (staged, files) = both(|| self.repo.git(["diff-index", "--cached", "--quiet", "HEAD"]).layer(layer).attempt(), || read_files(&self.repo, layer));
         self.layers[at].files = files?;
@@ -2428,8 +2476,9 @@ impl GitLayer {
             }
         }
         // A commit that has just finished there may be newer than what this command read.
-        let tip = self.repo.git(["rev-parse", &format!("refs/heads/layer/{name}")]).run()?.line();
-        self.tips.insert(name.clone(), tip);
+        let (tip, editor) =
+            both(|| self.repo.git(["rev-parse", &format!("refs/heads/layer/{name}")]).run(), || self.repo.git(["var", "GIT_EDITOR"]).in_cwd().attempt());
+        self.tips.insert(name.clone(), tip?.line());
         self.require_current(at)?;
         if let Some(folder) = self.selected_at(&name) {
             return fail(format!(
@@ -2443,18 +2492,14 @@ impl GitLayer {
         // ones: `git add -A` would take them into the layer, and `git stash -u` would take them off the disk.
         let ignore = self.state_file(at, "layer-ignore");
         files::write(&ignore, "*\n")?;
-        // With that, `git clean -X` would delete the whole project, as `git clean` would without it. A value that Git refuses
-        // stops it, and Git shows the text. `git stash -u` runs it too, and fails before it changes the files.
-        let no_clean = format!(
-            "a hook of git layer commit cannot run git clean or git stash -u, because the project is not part of {name}; --no-verify commits without hooks"
-        );
         // HEAD points at the branch only during the commit. If this dies, `layer-base` says of which commit the files are.
         let base = self.state_file(at, "layer-base");
         files::write(&base, &self.layers[at].head)?;
         self.repo.git(["symbolic-ref", "-m", ATTACHED, "HEAD", &format!("refs/heads/layer/{name}")]).layer(&self.layers[at]).run()?;
         mark_reserved(&self.layers[at], false)?;
-        let code =
-            self.repo.hand_over(Some(&self.layers[at]), &[format!("core.excludesFile={ignore}"), format!("clean.requireForce={no_clean}")], "commit", args)?;
+        // Without an editor, Git says so when it needs one.
+        let editor = editor.ok().filter(|answer| answer.ok()).map(|answer| answer.line()).unwrap_or_default();
+        let code = self.repo.commit(&self.layers[at], &ignore, &editor, args)?;
         // HEAD is the branch, and somebody else can have moved it since.
         let (moves, tip) = both(|| moves_of(&self.repo, &self.layers[at]), || self.repo.git(["rev-parse", &format!("refs/heads/layer/{name}")]).run());
         let moves = moves?;
@@ -2504,7 +2549,7 @@ impl GitLayer {
 
     pub fn diff(&self, given: Option<&str>, args: &[String]) -> Result<i32> {
         let at = self.require_active(&layer_name(given)?, true)?;
-        self.repo.hand_over(Some(&self.layers[at]), &[], "diff", args)
+        self.repo.hand_over(Some(&self.layers[at]), "diff", args)
     }
 
     pub fn restore(&mut self, given: Option<&str>, args: &[String]) -> Result<i32> {
@@ -2514,7 +2559,7 @@ impl GitLayer {
             self.restore_index(at, args, wanted.source.is_none())?
         } else {
             self.protect_places(at, wanted)?;
-            self.repo.hand_over(Some(&self.layers[at]), &[], "restore", args)?
+            self.repo.hand_over(Some(&self.layers[at]), "restore", args)?
         };
         self.refresh(at)?;
         Ok(code)
@@ -2528,7 +2573,7 @@ impl GitLayer {
         let reach_hidden = from_head.then(|| "--ignore-skip-worktree-bits".to_owned());
         let args: Vec<String> = reach_hidden.into_iter().chain(args.iter().cloned()).collect();
         self.on_a_copy(at, true, |core| {
-            let code = core.repo.hand_over(Some(&core.layers[at]), &[], "restore", &args)?;
+            let code = core.repo.hand_over(Some(&core.layers[at]), "restore", &args)?;
             let files = read_files(&core.repo, &core.layers[at])?;
             let before = &core.layers[at].files;
             let hidden: HashSet<&String> = before.hidden.iter().collect();
@@ -2615,7 +2660,7 @@ impl GitLayer {
     pub fn log(&self, given: Option<&str>, args: &[String]) -> Result<i32> {
         let mut full = vec![format!("refs/heads/layer/{}", layer_name(given)?)];
         full.extend_from_slice(args);
-        self.repo.hand_over(None, &[], "log", &full)
+        self.repo.hand_over(None, "log", &full)
     }
 
     /// Reads again what a Git command with the terminal may have changed.
@@ -2656,7 +2701,7 @@ impl GitLayer {
                     self.reserve(at, pending)?;
                 }
                 let held = &self.layers[at].files;
-                if only_staged.is_none() && held.hidden.iter().any(|file| self.main.conflicts(file)) {
+                if only_staged.is_none() && !self.is_merging()? && held.hidden.iter().any(|file| self.main.conflicts(file)) {
                     let added = self.repo.git(["diff-index", "--cached", "--name-only", "--diff-filter=A", "-z", "HEAD"]).attempt()?;
                     only_staged = Some(added.list().into_iter().collect::<HashSet<String>>());
                 }
@@ -2672,6 +2717,16 @@ impl GitLayer {
             result.push(status);
         }
         Ok(result)
+    }
+
+    /// Git is in the middle of bringing commits to the selected branch. What it staged is not something that the user added.
+    fn is_merging(&self) -> Result<bool> {
+        for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"] {
+            if exists(&join(&self.repo.git_dir, name))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn conflicts(&self, at: usize) -> Vec<Conflict> {

@@ -60,6 +60,14 @@ pub fn joined(files: &[String]) -> String {
     files.iter().flat_map(|file| [file.as_str(), "\0"]).collect()
 }
 
+/// Only the commit runs the hooks of the project. The others are for its branches: a `post-checkout` that installs packages or
+/// cleans has nothing to do in a layer.
+const WITHOUT_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
+
+/// To a hook with a layer as its repository, the whole project is something to clean. Git refuses this value and shows it.
+/// `git stash -u` cleans too, and fails before it changes the files.
+const NO_CLEAN: &str = "clean.requireForce=a hook cannot run git clean or git stash -u with a layer as its repository, because the project is not part of the layer; git layer commit --no-verify commits without hooks";
+
 impl Repo {
     /// What every call has in common. GitLayer's own commands do not trigger the hook that calls GitLayer.
     fn command(&self, folder: &str, layer: Option<&ActiveLayer>) -> Command {
@@ -75,7 +83,7 @@ impl Repo {
             // Git's file monitor would leave a process running for each layer, even after it is turned off.
             // GitLayer reads the log of the context to know which commits were made in it.
             command.env("GIT_DIR", &layer.admin).env("GIT_WORK_TREE", &self.root);
-            command.args(["-c", "core.sparseCheckout=false", "-c", "core.fsmonitor=false", "-c", "core.logAllRefUpdates=true"]);
+            command.args(["-c", "core.sparseCheckout=false", "-c", "core.fsmonitor=false", "-c", "core.logAllRefUpdates=true", "-c", NO_CLEAN]);
             if let Some(index) = &layer.index {
                 command.env("GIT_INDEX_FILE", index);
             }
@@ -101,20 +109,26 @@ impl Repo {
         }
     }
 
-    /// Hands the terminal to Git: editor, pager, hooks and signing work as usual.
-    pub fn hand_over(&self, layer: Option<&ActiveLayer>, config: &[String], command: &str, args: &[String]) -> Result<i32> {
+    /// Hands the terminal to Git, with its pager.
+    pub fn hand_over(&self, layer: Option<&ActiveLayer>, command: &str, args: &[String]) -> Result<i32> {
         let mut git = self.command(&self.cwd, layer);
-        for value in config {
-            git.arg("-c").arg(value);
-        }
         if layer.is_some() {
-            git.args(["-c", "status.showUntrackedFiles=no"]);
+            git.args(WITHOUT_HOOKS);
         }
-        let _waiting = interruption::ignore();
-        let status = git.arg(command).args(args).status().map_err(|error| not_started(&error))?;
-        Ok(status.code().unwrap_or(1))
+        with_terminal(git, command, args)
     }
 
+    /// `git commit` in a layer: editor, hooks and signing work as usual.
+    pub fn commit(&self, layer: &ActiveLayer, ignore: &str, editor: &str, args: &[String]) -> Result<i32> {
+        let mut git = self.command(&self.cwd, Some(layer));
+        git.arg("-c").arg(format!("core.excludesFile={ignore}")).args(["-c", "status.showUntrackedFiles=no"]);
+        if !editor.is_empty() {
+            // The editor can open a terminal, or stay open after the commit. In it, `git switch` would have the layer as its
+            // repository, and replace the files of the project without asking.
+            git.env("GIT_EDITOR", format!("unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_CONFIG_PARAMETERS; {editor}"));
+        }
+        with_terminal(git, "commit", args)
+    }
     /// Held only while the rules of the layers are read and written, so that two commands do not undo each other.
     /// The system releases it if the process dies. No branch can be called `.lock`, so no layer has this place.
     pub fn lock(&self) -> Result<Option<std::fs::File>> {
@@ -122,6 +136,12 @@ impl Repo {
         files::create_folder(&folder)?;
         files::lock(&files::join(&folder, ".lock"))
     }
+}
+
+fn with_terminal(mut git: Command, command: &str, args: &[String]) -> Result<i32> {
+    let _waiting = interruption::ignore();
+    let status = git.arg(command).args(args).status().map_err(|error| not_started(&error))?;
+    Ok(status.code().unwrap_or(1))
 }
 
 /// While an editor or a pager has the terminal, Ctrl+C is for it. If GitLayer ended, both would read the same keyboard as
@@ -228,6 +248,9 @@ impl<'a> Git<'a> {
         let name = self.name();
         let mut command = repo.command(if self.in_cwd || repo.root.is_empty() { &repo.cwd } else { &repo.root }, self.layer);
         command.args(options);
+        if self.layer.is_some() {
+            command.args(WITHOUT_HOOKS);
+        }
         for value in &self.config {
             command.arg("-c").arg(value);
         }
