@@ -49,6 +49,6 @@ Use `npm.cmd` where PowerShell blocks scripts.
 - Try things only in new disposable repositories, never in a personal one. The only exception is this repository using its own layers.
 - Do not change the global Git configuration, the permanent `PATH`, PowerShell policies or the Git installation.
 - Do not commit or push unless asked. Never force a push or rewrite published history.
-- **Ask before every speed measurement.** Other work uses the same machine, and each distorts the other.
+- **Heavy work waits for its turn.** Building, the whole test suite, speed measurements and load tests share the machine with other work, and each distorts the other. On the owner's computer use the queue in `CLAUDE.local.md`, which is not in Git. Without that file, ask first. GitHub Actions needs no turn.
 - Do not delete files you did not create. `artifacts/` and `.workshop/` are the owner's local folders.
 - Report what was really run and its result. Say what was not checked.
