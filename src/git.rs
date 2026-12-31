@@ -73,7 +73,9 @@ impl Repo {
         if let Some(layer) = layer {
             // The user's own sparse-checkout is not the layer's: with it, Git would take files of the user for hidden ones.
             // Git's file monitor would leave a process running for each layer, even after it is turned off.
-            command.env("GIT_DIR", &layer.admin).env("GIT_WORK_TREE", &self.root).args(["-c", "core.sparseCheckout=false", "-c", "core.fsmonitor=false"]);
+            // GitLayer reads the log of the context to know which commits were made in it.
+            command.env("GIT_DIR", &layer.admin).env("GIT_WORK_TREE", &self.root);
+            command.args(["-c", "core.sparseCheckout=false", "-c", "core.fsmonitor=false", "-c", "core.logAllRefUpdates=true"]);
             if let Some(index) = &layer.index {
                 command.env("GIT_INDEX_FILE", index);
             }

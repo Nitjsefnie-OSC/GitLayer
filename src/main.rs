@@ -276,17 +276,8 @@ fn commit_pending(core: &mut GitLayer) -> Result<i32> {
     Ok(0)
 }
 
-/// Says what the command found out on the way, before its result.
-fn told<T>(core: &mut GitLayer, result: Result<T>) -> Result<T> {
-    for notice in core.notices.drain(..) {
-        warn(&notice);
-    }
-    result
-}
-
 fn turn_on(core: &mut GitLayer, name: Option<&str>) -> Result<i32> {
-    let done = core.on(name);
-    let done = told(core, done)?;
+    let done = core.on(name)?;
     let name = &done.name;
     if let Some(entry) = &done.waiting {
         warn(&explain_waiting(name, entry));
@@ -367,8 +358,7 @@ fn run() -> Result<i32> {
         }
         "on" => return turn_on(&mut core, name),
         "off" => {
-            let done = core.off(name);
-            told(&mut core, done)?;
+            core.off(name)?;
             say(&format!("{shown}: inactive"));
         }
         "add" => {

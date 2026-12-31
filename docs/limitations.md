@@ -13,6 +13,7 @@ To regular Git, the files of a layer are ignored files, and **Git overwrites or 
 - **You delete a worktree where a layer is on**, with `git worktree remove` or a program that does it. Run `git layer off` first. The same goes for `git submodule deinit` with a layer inside the submodule.
 - **You run `git sparse-checkout set` and leave out the folder of the layer.**
 - **An `on` or `off` was interrupted and you switch branches before finishing it.** `git layer status` shows it. Run the same command again first.
+- **A filter of the project keeps part of a file out of Git**, as nbstripout does with the output of a notebook. That part is not an edit to Git, so `git layer off` and an update of that file take it away, as a branch switch does.
 
 It can also happen to files that are not the layer's:
 

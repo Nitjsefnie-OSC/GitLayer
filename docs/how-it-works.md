@@ -26,7 +26,7 @@ There is no state file. What GitLayer needs to remember is in places Git already
 | `skip-worktree` bit in the layer's index | Which files are hidden. |
 | A block in `.git/info/exclude` | Paths of the layers, so that `git add .` and `git status` ignore them. Your own rules there are kept. |
 | `hook.gitlayer` in the repository's configuration | Calls GitLayer after a branch switch. |
-| `layer-head`, `layer-busy`, `layer-commit`, `layer-base`, `layer-ignore` in the context | Last branch position seen, and marks of an operation in progress. |
+| `layer-head`, `layer-busy`, `layer-writing`, `layer-index`, `layer-commit`, `layer-base`, `layer-ignore` in the context | Last branch position seen, and marks of an operation in progress. |
 | `.git/layers/.lock` | Empty. Held for an instant while `info/exclude` is written, so that two commands do not undo each other. |
 
 `off` removes all of it, except the empty lock.
