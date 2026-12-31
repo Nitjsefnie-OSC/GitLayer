@@ -32,6 +32,7 @@ It can also happen to files that are not the layer's:
 - An update stops when a hidden file has a staged change, or when something of yours is where one of the layer's files was. The message says how to continue.
 - With more than 1,000 layer files, `core.untrackedCache=true` is written to the repository's configuration and stays there.
 - The paths of `git layer add` are literal, without globs. Those of `git layer restore` and `commit` are Git's: `"[c].md"` also means `c.md`, and `":(literal)[c].md"` means only that file.
+- A file in a submodule belongs to that repository: use `git layer` inside its folder.
 - During `git layer commit`, the project's commit hooks see only the files of the layer, not the new files of the project.
 - On Windows, a folder with accents renamed only in capitals, such as `ação` to `AÇÃO`, stops being ignored until the next `git layer add`.
 - Windows refuses paths over 260 characters unless `core.longpaths` is `true`.
@@ -42,4 +43,4 @@ It can also happen to files that are not the layer's:
 
 - Linux and macOS.
 - Git older than 2.56. The minimum of 2.36 comes from the documentation of the options used.
-- Submodules, Git LFS, filters and commit signing.
+- Commit signing with GPG. Signing with SSH, Git LFS, filters, line endings and submodules were checked in small scenarios.
