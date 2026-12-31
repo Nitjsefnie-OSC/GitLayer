@@ -1,0 +1,233 @@
+//! Calls the official Git, without a shell.
+
+use std::borrow::Cow;
+use std::ffi::OsStr;
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::thread;
+
+use crate::engine::ActiveLayer;
+use crate::{Error, Result, fail};
+
+/// GitLayer's own commands do not trigger the hook that calls GitLayer.
+const QUIET_HOOK: [&str; 2] = ["-c", "hook.gitlayer.enabled=false"];
+
+/// The folders of a repository, and how to run Git in it.
+pub struct Repo {
+    pub cwd: String,
+    pub root: String,
+    /// Where `cwd` is inside `root`, according to Git: `cwd` may be a link or a short Windows name.
+    pub folder: String,
+    pub git_dir: String,
+    pub common_dir: String,
+    /// Nothing may be written, so an editor can ask while another command is working.
+    pub read_only: bool,
+}
+
+pub struct Git<'a> {
+    repo: &'a Repo,
+    command: Command,
+    name: String,
+    input: Option<Vec<u8>>,
+}
+
+pub struct Output {
+    pub code: i32,
+    pub bytes: Vec<u8>,
+    pub err: String,
+}
+
+impl Output {
+    pub fn ok(&self) -> bool {
+        self.code == 0
+    }
+    pub fn text(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(&self.bytes)
+    }
+    /// An answer of a single line.
+    pub fn line(&self) -> String {
+        self.text().trim().to_owned()
+    }
+    /// The items of an answer given with `-z`.
+    pub fn list(&self) -> Vec<String> {
+        self.text().split('\0').filter(|item| !item.is_empty()).map(str::to_owned).collect()
+    }
+}
+
+/// Input for the commands that read a list with `-z --stdin`.
+pub fn joined(files: &[String]) -> String {
+    files.iter().flat_map(|file| [file.as_str(), "\0"]).collect()
+}
+
+impl Repo {
+    fn command(&self, folder: &str) -> Command {
+        let mut command = Command::new(std::env::var_os("GIT_LAYER_GIT").unwrap_or_else(|| "git".into()));
+        command.current_dir(folder);
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"] {
+            command.env_remove(name);
+        }
+        command
+    }
+
+    /// Runs in the root folder of the project; before it is known, in the current one.
+    pub fn git<A: AsRef<OsStr>>(&self, args: impl IntoIterator<Item = A>) -> Git<'_> {
+        self.git_with(&[], args)
+    }
+
+    /// Like `git`, with configuration values only for this command.
+    pub fn git_with<A: AsRef<OsStr>>(&self, config: &[&str], args: impl IntoIterator<Item = A>) -> Git<'_> {
+        let mut command = self.command(if self.root.is_empty() { &self.cwd } else { &self.root });
+        command.arg("--literal-pathspecs").args(QUIET_HOOK);
+        for value in config {
+            command.arg("-c").arg(value);
+        }
+        let mut args = args.into_iter().peekable();
+        let name = args.peek().map(|name| name.as_ref().to_string_lossy().into_owned()).unwrap_or_default();
+        command.args(args);
+        if self.read_only {
+            command.env("GIT_OPTIONAL_LOCKS", "0");
+        }
+        Git { repo: self, command, name, input: None }
+    }
+
+    /// Hands the terminal to Git: editor, pager, hooks and signing work as usual.
+    pub fn hand_over(&self, layer: Option<&ActiveLayer>, command: &str, args: &[String]) -> Result<i32> {
+        let mut git = self.command(&self.cwd);
+        git.args(QUIET_HOOK);
+        if let Some(layer) = layer {
+            git.args(["-c", "status.showUntrackedFiles=no"]).env("GIT_DIR", &layer.admin).env("GIT_WORK_TREE", &self.root);
+        }
+        let status = git.arg(command).args(args).status().map_err(|error| not_started(&error))?;
+        Ok(status.code().unwrap_or(1))
+    }
+}
+
+fn not_started(error: &std::io::Error) -> Error {
+    Error(format!("Git could not be started: {error}"))
+}
+
+impl Git<'_> {
+    pub fn layer(mut self, layer: &ActiveLayer) -> Self {
+        self.command.env("GIT_DIR", &layer.admin).env("GIT_WORK_TREE", &self.repo.root);
+        self
+    }
+
+    /// Runs in the folder of the user, where the paths they typed make sense.
+    pub fn in_cwd(mut self) -> Self {
+        self.command.current_dir(&self.repo.cwd);
+        self
+    }
+
+    pub fn input(mut self, input: impl Into<Vec<u8>>) -> Self {
+        self.input = Some(input.into());
+        self
+    }
+
+    /// The answer is read by the program, so it cannot be translated.
+    pub fn untranslated(mut self) -> Self {
+        self.command.env("LC_ALL", "C");
+        self
+    }
+
+    /// Runs, and a failure of Git is an error with its own message.
+    pub fn run(self) -> Result<Output> {
+        let name = self.name.clone();
+        let output = self.attempt()?;
+        if output.ok() {
+            return Ok(output);
+        }
+        fail(if output.err.is_empty() { format!("git {name} exited with code {}", output.code) } else { output.err })
+    }
+
+    /// Runs, and the caller decides what a failure of Git means.
+    pub fn attempt(mut self) -> Result<Output> {
+        self.command.stdin(if self.input.is_some() { Stdio::piped() } else { Stdio::null() });
+        self.command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            self.command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = self.command.spawn().map_err(|error| not_started(&error))?;
+        let pipe = child.stdin.take();
+        let output = thread::scope(|scope| {
+            if let (Some(mut pipe), Some(input)) = (pipe, self.input) {
+                // Git may finish without reading all of its input; the exit code decides.
+                scope.spawn(move || drop(pipe.write_all(&input)));
+            }
+            child.wait_with_output()
+        });
+        let output = output.map_err(|error| Error(format!("git {} could not be read: {error}", self.name)))?;
+        Ok(Output { code: output.status.code().unwrap_or(1), err: String::from_utf8_lossy(&output.stderr).trim().to_owned(), bytes: output.stdout })
+    }
+}
+
+/// Runs both at the same time. Independent Git commands spend their time waiting, so together they cost one.
+pub fn both<A: Send, B>(first: impl FnOnce() -> A + Send, second: impl FnOnce() -> B) -> (A, B) {
+    thread::scope(|scope| {
+        let first = scope.spawn(first);
+        let second = second();
+        (finish(first), second)
+    })
+}
+
+/// Runs the same work for every item at the same time.
+pub fn each<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let work = &work;
+    thread::scope(|scope| {
+        let running: Vec<_> = items.iter().map(|item| scope.spawn(move || work(item))).collect();
+        running.into_iter().map(finish).collect()
+    })
+}
+
+fn finish<T>(thread: thread::ScopedJoinHandle<'_, T>) -> T {
+    thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// Whether a process is alive. When the system does not let it be seen, it exists. Zero is nobody.
+#[cfg(windows)]
+pub fn running(pid: u32) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 258;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    // SAFETY: plain values go in, and the handle is used only when it is valid and closed once.
+    unsafe {
+        let handle = if pid == 0 { return false } else { OpenProcess(SYNCHRONIZE, 0, pid) };
+        if handle.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+        }
+        let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        CloseHandle(handle);
+        alive
+    }
+}
+
+/// Whether a process is alive. When the system does not let it be seen, it exists. Zero is nobody.
+#[cfg(unix)]
+pub fn running(pid: u32) -> bool {
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    let Some(pid) = i32::try_from(pid).ok().filter(|pid| *pid != 0) else { return false };
+    // SAFETY: signal 0 only asks whether the process exists.
+    unsafe { kill(pid, 0) == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn this_process_is_running_and_an_impossible_one_is_not() {
+        assert!(running(std::process::id()));
+        assert!(!running(2_147_483_647));
+    }
+}

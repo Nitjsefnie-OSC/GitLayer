@@ -1,0 +1,374 @@
+//! Commands and messages.
+
+mod engine;
+mod files;
+mod git;
+mod json;
+
+use std::io::{self, BufRead, IsTerminal, Write};
+
+use engine::{Conflict, FileChange, GitLayer, LayerStatus, SwitchReport};
+use json::Json;
+
+/// A message for the user: what happened and how to continue.
+#[derive(Debug)]
+pub struct Error(String);
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    fn at(path: &str, error: &io::Error) -> Self {
+        Self(format!("{path}: {error}"))
+    }
+}
+
+fn fail<T>(message: impl Into<String>) -> Result<T> {
+    Err(Error(message.into()))
+}
+
+const HELP: &str = "GitLayer — use layer/<name> branches as layers on top of the current branch
+  git layer create <name>                 create the empty branch layer/<name>
+  git layer on <name>                     put the layer's files into the project
+  git layer off <name>                    take the files out; the branch stays
+  git layer list|status [--json] [--read-only]
+  git layer add [-f] <name> [path...]     (default: . in the current folder)
+  git layer commit <name> [git commit options]
+  git layer commit                        go through the layers that have staged files
+  git layer diff|restore|log <name> [Git options]
+  git layer --cwd <folder> <command>
+
+A layer is still a branch: git switch layer/<name> selects it as usual.
+";
+
+/// Prints a line. The reader may be gone, as in `git layer status | head`; that is not an error.
+fn say(text: &str) {
+    let _ = writeln!(io::stdout(), "{text}");
+}
+
+fn warn(text: &str) {
+    let _ = writeln!(io::stderr(), "{text}");
+}
+
+fn describe(layer: &LayerStatus) -> String {
+    if layer.selected {
+        return "selected as the current branch".to_owned();
+    }
+    if !layer.remotes.is_empty() {
+        return format!("available on {}", layer.remotes.join(", "));
+    }
+    if !layer.active {
+        return "inactive".to_owned();
+    }
+    let missing = layer.modified.iter().filter(|file| file.status == 'D').count();
+    let conflicts = layer.conflicts.len();
+    let mut notes = vec![format!("{} staged", layer.staged.len()), format!("{} modified", layer.modified.len().saturating_sub(missing + conflicts))];
+    for (count, what) in [(missing, "missing"), (conflicts, "in conflict"), (layer.hidden.len(), "hidden")] {
+        if count > 0 {
+            notes.push(format!("{count} {what}"));
+        }
+    }
+    if layer.outdated {
+        notes.push("the branch moved: run on again".to_owned());
+    }
+    if layer.interrupted {
+        notes.push("interrupted: run on or off again".to_owned());
+    }
+    format!("active; {}", notes.join(", "))
+}
+
+/// Paths ready to paste in a command.
+fn list<'a>(files: impl IntoIterator<Item = &'a String>) -> String {
+    let files: Vec<&String> = files.into_iter().collect();
+    if files.len() > 5 {
+        return "<files>".to_owned();
+    }
+    let plain = |letter: char| letter.is_ascii_alphanumeric() || matches!(letter, '_' | '.' | '/' | '-');
+    let quoted: Vec<String> = files.iter().map(|file| if file.chars().all(plain) { (*file).clone() } else { format!("\"{file}\"") }).collect();
+    quoted.join(" ")
+}
+
+/// How to finish an update that changed the same place as the user's edits.
+fn explain_conflict(name: &str, conflicts: &[Conflict]) -> String {
+    let files = list(conflicts.iter().map(|item| &item.path));
+    let deleted = list(conflicts.iter().filter(|item| item.deleted).map(|item| &item.path));
+    let kept = list(conflicts.iter().filter(|item| !item.deleted).map(|item| &item.path));
+    let mut lines = vec![
+        "  The layer was updated, and the update changed the same place as your edits. To finish:".to_owned(),
+        "    1. open each file in conflict and keep what you want (in text files Git marked both versions with <<<<<<< and >>>>>>>)".to_owned(),
+    ];
+    if !deleted.is_empty() {
+        lines.push(format!("       the update deleted {deleted}: delete the file too, or leave it to keep your version"));
+    }
+    lines.push(format!("    2. git layer add {name} {files}"));
+    lines.push(format!("    3. git layer commit {name} -m \"message\""));
+    if !kept.is_empty() {
+        lines.push(format!("  To give up your edits instead: git layer restore {name} --staged --worktree {kept}"));
+    }
+    lines.join("\n")
+}
+
+/// Edits that an update put aside and could not put back.
+fn explain_waiting(name: &str, entry: &str) -> String {
+    [
+        format!("{name}: some of your edits are not in the files. They are only in {entry}, because the same files have other changes or a file of yours is in their place."),
+        format!("  To put them back: commit those changes to the layer, or move your file to another place, then git layer on {name}"),
+        format!("  To see them: git stash show -p \"{entry}\""),
+        format!("  If you no longer want them: git stash drop \"{entry}\""),
+    ]
+    .join("\n")
+}
+
+/// Files that left the disk without `git layer off`: `git clean -x`, or the user deleted them.
+fn explain_missing(layer: &LayerStatus) -> String {
+    let name = &layer.name;
+    // `.` would also undo the other edits.
+    let only = layer.modified.iter().all(|file| file.status == 'D');
+    [
+        "  Some files of the layer are no longer in the project (deleted, or removed by git clean -x).".to_owned(),
+        format!("  To bring them back: git layer restore {name} {}", if only { ". (from the root folder of the project)" } else { "<files>" }),
+        format!("  If you deleted them on purpose: git layer add {name} <files>"),
+    ]
+    .join("\n")
+}
+
+/// Files of the layer that are hidden for a reason the user probably did not intend.
+fn explain_hidden(layer: &LayerStatus) -> Vec<String> {
+    let name = &layer.name;
+    let mut lines = Vec::new();
+    if let Some(first) = layer.hidden.iter().find(|file| file.only_staged) {
+        let staged = list(layer.hidden.iter().filter(|file| file.only_staged).map(|file| &file.path));
+        let branch = first.by.as_deref().unwrap_or("HEAD");
+        lines.push(format!("  Also added to {branch}, with git add -f or because of a ! rule in .gitignore: {staged}"));
+        lines.push(format!("  To leave it only in the layer: git rm --cached {staged}, then git layer on {name}"));
+    }
+    let yours = list(layer.hidden.iter().filter(|file| file.by.as_deref() == Some("untracked file")).map(|file| &file.path));
+    if !yours.is_empty() {
+        lines.push(format!("  Files of yours are in the place of the layer's: {yours}"));
+        lines.push(format!("  To put yours in the layer: git layer add {name} {yours}"));
+        lines.push(format!("  To use the layer's: move yours to another place, then git layer on {name}"));
+    }
+    lines
+}
+
+/// Printed by Git after a switch, so it only speaks when a layer changed.
+fn print_switch(reports: &[SwitchReport]) {
+    for SwitchReport { name, branch, selected, hidden, back } in reports {
+        if *selected {
+            say(&format!("Layer {name}: its branch was selected, so it is no longer active as a layer."));
+        }
+        if !hidden.is_empty() {
+            let branch = if branch.is_empty() { "this commit" } else { branch };
+            say(&format!(
+                "Layer {name}: {branch} has its own version of {}. The layer's version comes back when you leave; edits that were not in git layer add were replaced.",
+                engine::preview(hidden)
+            ));
+        }
+        if !back.is_empty() {
+            say(&format!("Layer {name}: back in the project: {}", engine::preview(back)));
+        }
+    }
+}
+
+fn print_status(layers: &[LayerStatus], details: bool) {
+    if layers.is_empty() {
+        say("No layers.");
+    }
+    for layer in layers {
+        let name = &layer.name;
+        say(&format!("{name}: {}", describe(layer)));
+        if !details || layer.interrupted {
+            continue;
+        }
+        for file in &layer.staged {
+            say(&format!("  stage {} {}", file.status, file.path));
+        }
+        for file in &layer.modified {
+            say(&if file.status == 'U' { format!("  conflict {}", file.path) } else { format!("  disk {} {}", file.status, file.path) });
+        }
+        for file in &layer.hidden {
+            let why = match &file.by {
+                Some(by) => format!("taken by {by}"),
+                None => format!("free: git layer on {name} brings it back"),
+            };
+            say(&format!("  hidden {} ({why})", file.path));
+        }
+        for line in explain_hidden(layer) {
+            say(&line);
+        }
+        if !layer.conflicts.is_empty() {
+            say(&explain_conflict(name, &layer.conflicts));
+        }
+        if layer.modified.iter().any(|file| file.status == 'D') {
+            say(&explain_missing(layer));
+        }
+    }
+}
+
+/// The answer of `status --json`. Other programs read it: names and meanings stay.
+fn status_json(layers: &[LayerStatus]) -> String {
+    let texts = |items: &[String]| Json::list(items, |text| text.as_str().into());
+    let changes = |items: &[FileChange]| {
+        Json::list(items, |item| Json::Object(vec![("status", Json::Text(item.status.to_string())), ("path", item.path.as_str().into())]))
+    };
+    let layers = Json::list(layers, |layer| {
+        Json::Object(vec![
+            ("name", layer.name.as_str().into()),
+            ("active", layer.active.into()),
+            ("selected", layer.selected.into()),
+            ("remotes", texts(&layer.remotes)),
+            ("outdated", layer.outdated.into()),
+            ("interrupted", layer.interrupted.into()),
+            ("files", texts(&layer.files)),
+            ("staged", changes(&layer.staged)),
+            ("modified", changes(&layer.modified)),
+            ("conflicts", Json::list(&layer.conflicts, |item| Json::Object(vec![("path", item.path.as_str().into()), ("deleted", item.deleted.into())]))),
+            (
+                "hidden",
+                Json::list(&layer.hidden, |file| {
+                    let mut fields = vec![("path", file.path.as_str().into()), ("by", file.by.as_deref().map_or(Json::Null, Json::from))];
+                    if file.only_staged {
+                        fields.push(("onlyStaged", true.into()));
+                    }
+                    Json::Object(fields)
+                }),
+            ),
+        ])
+    });
+    Json::Object(vec![("layers", layers)]).write()
+}
+
+/// Asks in the terminal. The end of the input is an empty answer.
+fn ask(question: &str) -> Result<String> {
+    let _ = write!(io::stdout(), "{question}");
+    let _ = io::stdout().flush();
+    let mut answer = String::new();
+    match io::stdin().lock().read_line(&mut answer) {
+        Ok(_) => Ok(answer.trim().to_owned()),
+        Err(error) => fail(format!("The answer could not be read: {error}")),
+    }
+}
+
+fn commit_pending(core: &mut GitLayer) -> Result<i32> {
+    let pending: Vec<LayerStatus> = core.status()?.into_iter().filter(|layer| !layer.staged.is_empty()).collect();
+    if pending.is_empty() {
+        say("No staged changes in any layer.");
+        return Ok(0);
+    }
+    if !io::stdin().is_terminal() {
+        return fail("Interactive commit needs a terminal; use commit <name> -m <message>.");
+    }
+    for layer in pending {
+        say(&format!("\nLayer {}", layer.name));
+        for file in &layer.staged {
+            say(&format!("  {} {}", file.status, file.path));
+        }
+        let message = ask("Message (empty stops here): ")?;
+        if message.is_empty() || !matches!(ask("Commit? [y/N] ")?.to_lowercase().as_str(), "y" | "yes") {
+            return Ok(0);
+        }
+        let code = core.commit(Some(&layer.name), &["-m".to_owned(), message])?;
+        if code != 0 {
+            return Ok(code);
+        }
+    }
+    Ok(0)
+}
+
+fn turn_on(core: &mut GitLayer, name: Option<&str>) -> Result<i32> {
+    let done = core.on(name)?;
+    let name = &done.name;
+    if let Some(entry) = &done.waiting {
+        warn(&explain_waiting(name, entry));
+    }
+    if !done.conflicts.is_empty() {
+        let files = list(done.conflicts.iter().map(|item| &item.path));
+        let copy = done.saved.map(|entry| format!("\n  A copy of your edits is in {entry} (git stash show -p \"{entry}\").")).unwrap_or_default();
+        warn(&format!("{name}: updated, with {} in conflict: {files}\n{}{copy}", done.conflicts.len(), explain_conflict(name, &done.conflicts)));
+        return Ok(1);
+    }
+    let hidden = if done.hidden > 0 { format!("; {} files hidden because their path is taken (git layer status)", done.hidden) } else { String::new() };
+    say(&format!("{name}: active{hidden}"));
+    Ok(i32::from(done.waiting.is_some()))
+}
+
+fn run() -> Result<i32> {
+    let mut args = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        match arg.into_string() {
+            Ok(arg) => args.push(arg),
+            Err(arg) => return fail(format!("This argument is not valid Unicode: {}", arg.to_string_lossy())),
+        }
+    }
+    let current = std::env::current_dir().map_err(|error| Error(format!("The current folder cannot be read: {error}")))?;
+    let mut cwd = files::absolute("", &current.to_string_lossy());
+    let mut args = args.into_iter().peekable();
+    if args.next_if(|arg| arg == "--cwd").is_some() {
+        let Some(folder) = args.next() else { return fail("--cwd needs a folder.") };
+        cwd = files::absolute(&cwd, &folder);
+        if !files::exists(&cwd)? {
+            return fail(format!("Folder {folder} does not exist."));
+        }
+    }
+    let command = args.next().unwrap_or_default();
+    if matches!(command.as_str(), "" | "help" | "--help" | "-h") {
+        say(HELP);
+        return Ok(0);
+    }
+    let mut rest: Vec<String> = args.collect();
+    let has = |rest: &[String], option: &str| rest.iter().any(|arg| arg == option);
+    match command.as_str() {
+        "list" | "status" => {
+            let layers = GitLayer::open(&cwd, has(&rest, "--read-only"))?.status()?;
+            if has(&rest, "--json") {
+                say(&status_json(&layers))
+            } else {
+                print_status(&layers, command == "status")
+            }
+            return Ok(0);
+        }
+        "create" | "on" | "off" | "add" | "commit" | "diff" | "restore" | "log" | "after-switch" => {}
+        _ => return fail(format!("Unknown command: {command}\n{HELP}")),
+    }
+    let mut core = GitLayer::open(&cwd, false)?;
+    let force = command == "add" && matches!(rest.first().map(String::as_str), Some("-f" | "--force"));
+    if force {
+        rest.remove(0);
+    }
+    let given = if rest.is_empty() { None } else { Some(rest.remove(0)) };
+    let name = given.as_deref();
+    let shown = name.unwrap_or_default();
+    match command.as_str() {
+        // Called by Git itself, through the hook that exists while a layer is active.
+        "after-switch" => print_switch(&core.after_switch()?),
+        "create" => {
+            let commit = core.create(name)?;
+            say(&format!("{shown}: {commit}"));
+        }
+        "on" => return turn_on(&mut core, name),
+        "off" => {
+            core.off(name)?;
+            say(&format!("{shown}: inactive"));
+        }
+        "add" => {
+            if rest.first().is_some_and(|arg| arg == "--") {
+                rest.remove(0);
+            }
+            let result = core.add(name, &rest, force)?;
+            say(&format!("{shown}: {} updated, {} new files staged", result.updated, result.added));
+        }
+        "commit" if name.is_none() => return commit_pending(&mut core),
+        "commit" => return core.commit(name, &rest),
+        "diff" => return core.diff(name, &rest),
+        "restore" => return core.restore(name, &rest),
+        _ => return core.log(name, &rest),
+    }
+    Ok(0)
+}
+
+fn main() {
+    let code = run().unwrap_or_else(|Error(message)| {
+        warn(&format!("git-layer: {message}"));
+        1
+    });
+    std::process::exit(code);
+}

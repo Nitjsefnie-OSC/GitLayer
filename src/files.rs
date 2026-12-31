@@ -1,0 +1,309 @@
+//! Paths in Git's form (`C:/project/file`) and the disk access that uses them.
+
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::fs::{self, Metadata};
+use std::io::{self, ErrorKind};
+use std::path::PathBuf;
+
+use crate::{Error, Result};
+
+/// Name to compare: Windows and macOS do not tell upper from lower case.
+pub fn fold(path: &str) -> Cow<'_, str> {
+    if cfg!(any(windows, target_os = "macos")) { Cow::Owned(path.to_lowercase()) } else { Cow::Borrowed(path) }
+}
+
+/// Length of the root: `/`, `C:/` or `//server/share/`. Zero when the path is relative.
+fn root_length(path: &str) -> usize {
+    if cfg!(windows) {
+        let bytes = path.as_bytes();
+        if bytes.len() > 2 && has_drive(path) && bytes[2] == b'/' {
+            return 3;
+        }
+        if let Some(rest) = path.strip_prefix("//") {
+            return rest.match_indices('/').nth(1).map_or(path.len(), |(at, _)| at + 3);
+        }
+    }
+    usize::from(path.starts_with('/'))
+}
+
+fn has_drive(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() > 1 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Forward slashes, and without the `\\?\` that Windows may put in front.
+fn slashes(path: &str) -> String {
+    if !cfg!(windows) {
+        return path.to_owned();
+    }
+    let path = path.replace('\\', "/");
+    if let Some(share) = path.strip_prefix("//?/UNC/") {
+        return format!("//{share}");
+    }
+    path.strip_prefix("//?/").map(str::to_owned).unwrap_or(path)
+}
+
+pub fn is_absolute(path: &str) -> bool {
+    root_length(&slashes(path)) > 0
+}
+
+/// Full path, without `.` or `..`. It ends in a slash only when it is a root. The disk is not consulted.
+pub fn absolute(base: &str, path: &str) -> String {
+    let path = slashes(path);
+    let full = match root_length(&path) {
+        0 if cfg!(windows) && has_drive(&path) => {
+            let (drive, rest) = path.split_at(2);
+            let same = base.get(..2).is_some_and(|other| other.eq_ignore_ascii_case(drive));
+            format!("{}/{rest}", if same { base } else { drive })
+        }
+        0 => format!("{base}/{path}"),
+        1 if cfg!(windows) => format!("{}{path}", &base[..root_length(base)]),
+        _ => path,
+    };
+    let (root, rest) = full.split_at(root_length(&full));
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    format!("{}/{}", root.trim_end_matches('/'), parts.join("/"))
+}
+
+/// Adds a path that Git gave, which is already clean.
+pub fn join(folder: &str, path: &str) -> String {
+    format!("{}/{path}", folder.trim_end_matches('/'))
+}
+
+/// Path from one full path to the other; the second one itself when they do not have the same root.
+pub fn relative(from: &str, to: &str) -> String {
+    let (from_root, from_rest) = from.split_at(root_length(from));
+    let (to_root, to_rest) = to.split_at(root_length(to));
+    if fold(from_root) != fold(to_root) {
+        return to.to_owned();
+    }
+    let from: Vec<&str> = from_rest.split('/').filter(|part| !part.is_empty()).collect();
+    let to: Vec<&str> = to_rest.split('/').filter(|part| !part.is_empty()).collect();
+    let shared = from.iter().zip(&to).take_while(|(a, b)| fold(a) == fold(b)).count();
+    let mut parts = vec![".."; from.len() - shared];
+    parts.extend(&to[shared..]);
+    parts.join("/")
+}
+
+/// The path from `folder`, or nothing when it is outside.
+pub fn inside(folder: &str, path: &str) -> Option<String> {
+    let path = relative(folder, path);
+    (path != ".." && !path.starts_with("../") && root_length(&path) == 0).then_some(path)
+}
+
+/// Full path to compare with others.
+pub fn place(path: &str) -> String {
+    fold(&absolute("", path)).into_owned()
+}
+
+/// Folders above a repository path, the closest first.
+fn folders(path: &str) -> impl Iterator<Item = &str> {
+    let above = |path: &str| path.rfind('/').filter(|at| *at > 0);
+    std::iter::successors(above(path).map(|at| &path[..at]), move |folder| above(folder).map(|at| &folder[..at]))
+}
+
+/// Every folder of these repository paths, once.
+pub fn all_folders(files: &[String]) -> HashSet<&str> {
+    let mut found = HashSet::new();
+    for file in files {
+        for folder in folders(file) {
+            if !found.insert(folder) {
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// Taken paths, including file × folder conflicts and names that differ only in case on Windows.
+#[derive(Default)]
+pub struct PathSet {
+    files: HashSet<String>,
+    folders: HashSet<String>,
+}
+
+impl PathSet {
+    pub fn new<'a>(files: impl IntoIterator<Item = &'a String>) -> Self {
+        let mut set = Self::default();
+        set.add(files);
+        set
+    }
+
+    pub fn add<'a>(&mut self, files: impl IntoIterator<Item = &'a String>) {
+        for file in files {
+            let key = fold(file).into_owned();
+            for folder in folders(&key) {
+                if self.folders.contains(folder) {
+                    break;
+                }
+                self.folders.insert(folder.to_owned());
+            }
+            self.files.insert(key);
+        }
+    }
+
+    pub fn conflicts(&self, file: &str) -> bool {
+        let key = fold(file);
+        self.files.contains(&*key) || self.folders.contains(&*key) || folders(&key).any(|folder| self.files.contains(folder))
+    }
+}
+
+/// The form in which Windows takes the name literally: long paths work, and `name.` is not read as `name`.
+fn disk(path: &str) -> PathBuf {
+    if !cfg!(windows) {
+        return PathBuf::from(path);
+    }
+    let path = path.replace('/', "\\");
+    PathBuf::from(match path.strip_prefix(r"\\") {
+        Some(share) => format!(r"\\?\UNC\{share}"),
+        None => format!(r"\\?\{path}"),
+    })
+}
+
+/// "Does not exist" is an answer; any other failure is an error, and never taken as a free path.
+fn found<T>(path: &str, result: io::Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename) => Ok(None),
+        Err(error) => Err(Error::at(path, &error)),
+    }
+}
+
+fn done<T>(path: &str, result: io::Result<T>) -> Result<T> {
+    result.map_err(|error| Error::at(path, &error))
+}
+
+/// What is at the path; a link is not followed.
+pub fn look(path: &str) -> Result<Option<Metadata>> {
+    found(path, fs::symlink_metadata(disk(path)))
+}
+
+pub fn exists(path: &str) -> Result<bool> {
+    Ok(look(path)?.is_some())
+}
+
+pub fn read(path: &str) -> Result<Option<Vec<u8>>> {
+    found(path, fs::read(disk(path)))
+}
+
+pub fn read_text(path: &str) -> Result<Option<String>> {
+    Ok(read(path)?.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+pub fn write(path: &str, content: impl AsRef<[u8]>) -> Result<()> {
+    done(path, fs::write(disk(path), content))
+}
+
+pub fn remove(path: &str) -> Result<()> {
+    found(path, fs::remove_file(disk(path))).map(|_| ())
+}
+
+pub fn create_folder(path: &str) -> Result<()> {
+    done(path, fs::create_dir_all(disk(path)))
+}
+
+/// Replaces the file in one step: a crash halfway must not take its old content with it.
+pub fn replace(path: &str, content: &[u8]) -> Result<()> {
+    let draft = format!("{path}.layer");
+    write(&draft, content)?;
+    if fs::rename(disk(&draft), disk(path)).is_err() {
+        // On Windows the replacement fails while another program is reading the file.
+        done(path, fs::copy(disk(&draft), disk(path)))?;
+        remove(&draft)?;
+    }
+    Ok(())
+}
+
+/// Folders inside a folder, by name. Links are not included.
+pub fn subfolders(path: &str) -> Result<Vec<String>> {
+    let Some(entries) = found(path, fs::read_dir(disk(path)))? else { return Ok(Vec::new()) };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = done(path, entry)?;
+        if done(path, entry.file_type())?.is_dir() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Writes over the start of a file, only if it begins with `expected`. The length does not change.
+pub fn overwrite_start(path: &str, expected: &str, start: &str) -> io::Result<()> {
+    use std::io::Write;
+    if fs::read(disk(path))?.starts_with(expected.as_bytes()) {
+        fs::OpenOptions::new().write(true).open(disk(path))?.write_all(start.as_bytes())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(files: &[&str]) -> PathSet {
+        PathSet::new(&files.iter().map(|file| (*file).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_path_conflicts_with_the_same_file_and_with_a_folder_in_its_place() {
+        let taken = set(&["app/config/base.json", "notes"]);
+        for file in ["app/config/base.json", "app/config", "app", "notes", "notes/today.md"] {
+            assert!(taken.conflicts(file), "{file}");
+        }
+        for file in ["app/config/other.json", "app/configs", "note", "base.json"] {
+            assert!(!taken.conflicts(file), "{file}");
+        }
+    }
+
+    #[test]
+    fn folders_are_listed_once() {
+        let files = ["a/b/c.txt", "a/b/d.txt", "e.txt"].map(str::to_owned);
+        let mut found: Vec<_> = all_folders(&files).into_iter().collect();
+        found.sort();
+        assert_eq!(found, ["a", "a/b"]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_paths() {
+        assert_eq!(absolute(r"C:\project", r"src\..\bin\.\x"), "C:/project/bin/x");
+        assert_eq!(absolute("C:/project", "D:/other/"), "D:/other");
+        assert_eq!(absolute("C:/project", "c:file"), "C:/project/file");
+        assert_eq!(absolute("C:/project", "/file"), "C:/file");
+        assert_eq!(absolute("C:/project", "../../.."), "C:/");
+        assert_eq!(absolute("", r"\\?\C:\project"), "C:/project");
+        assert_eq!(absolute("", r"\\?\UNC\server\share\a"), "//server/share/a");
+        assert_eq!(absolute("//server/share/a", "../../b"), "//server/share/b");
+        assert_eq!(join("C:/", "file"), "C:/file");
+        assert_eq!(relative("C:/Project/src", "c:/project/bin/x"), "../bin/x");
+        assert_eq!(relative("C:/project", "D:/x"), "D:/x");
+        assert_eq!(inside("C:/project", "C:/PROJECT/x").as_deref(), Some("x"));
+        assert_eq!(inside("C:/project", "C:/project").as_deref(), Some(""));
+        assert_eq!(inside("C:/project", "C:/project2"), None);
+        assert_eq!(inside("C:/project", "D:/x"), None);
+        assert_eq!(disk("C:/a/b."), PathBuf::from(r"\\?\C:\a\b."));
+        assert_eq!(disk("//server/share/a"), PathBuf::from(r"\\?\UNC\server\share\a"));
+        assert!(set(&["App/Base.txt"]).conflicts("app/base.TXT"));
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn unix_paths() {
+        assert_eq!(absolute("/project", "src/../bin/./x"), "/project/bin/x");
+        assert_eq!(absolute("/project", r"a\b"), r"/project/a\b");
+        assert_eq!(relative("/project/src", "/project/bin/x"), "../bin/x");
+        assert_eq!(inside("/project", "/project2"), None);
+        assert_eq!(join("/", "file"), "/file");
+    }
+}

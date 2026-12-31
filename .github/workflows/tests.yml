@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, rust]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -27,11 +27,28 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+      - run: rustc --version
+      - run: cargo fmt --check
+      - run: cargo clippy --release --locked --all-targets -- -D warnings
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      # Git finds the executable in place of the scripts that call Node.js.
+      - name: Use the executable
+        shell: bash
+        run: |
+          rm bin/git-layer bin/git-layer.cmd
+          cp target/release/git-layer.exe bin/
+          ls -l bin
       - run: npm ci --ignore-scripts
       # The tests are in a layer of this repository.
       - name: Turn on the tests layer
         run: |
           git fetch --depth 1 origin +refs/heads/layer/tests:refs/remotes/origin/layer/tests
-          node src/cli.ts on tests
+          bin/git-layer.exe on tests
       - run: npm run check
       - run: npm test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: git-layer-windows
+          path: target/release/git-layer.exe
