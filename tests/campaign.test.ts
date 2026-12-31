@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { branch, elsewhere, fixture, gitExe, inRepo, paths, rules, seed, state, stopAt, type Fixture } from './helpers.ts';
@@ -57,6 +57,29 @@ test('a branch that moves under pending edits does not turn them into the undoin
   assert.equal(state(f, 'ai').outdated, false);
 }));
 
+for (const staged of [false, true]) {
+  test(`an edit ${staged ? 'in the index ' : ''}keeps the branch of the layer from being selected, even after the branch moves`, () => inRepo(f => {
+    seed(f, 'ai', { 'notes.md': 'one\n', 'other.md': 'one\n' });
+    f.write('notes.md', 'mine\n');
+    f.layer(staged ? ['add', 'ai', '.'] : ['status']);
+    const refused = (when: string): void => {
+      assert.match(f.git(['switch', 'layer/ai'], { ok: false }).stderr, /already used by worktree/, when);
+      assert.equal(f.read('notes.md'), 'mine\n', when);
+    };
+    refused('before');
+    pull(f, { 'other.md': 'theirs\n' });
+    refused('after the branch moved');
+    f.layer(['status']);
+    refused('after a status');
+    f.layer(['on', 'ai']);
+    f.layer(['status']);
+    refused('after the update');
+    f.layer(['commit', 'ai', '-am', 'mine']);
+    f.git(['switch', 'layer/ai']);
+    assert.deepEqual([f.read('notes.md'), f.read('other.md')], ['mine\n', 'theirs\n']);
+  }));
+}
+
 test('a commit waits for the merge that is open in another folder', () => inRepo(f => {
   seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
   const tree = join(dirname(f.root), 'merge');
@@ -64,10 +87,10 @@ test('a commit waits for the merge that is open in another folder', () => inRepo
   f.write('b.md', 'mine\n');
   f.layer(['add', 'ai', '.']);
   const refused = f.layer(['commit', 'ai', '-m', 'mine'], { ok: false });
-  assert.match(refused.stderr, /layer\/ai is also selected in .*merge, and the next commit there would undo this one/);
+  assert.match(refused.stderr, /layer\/ai is also selected in .*merge, and the next commit there would undo this one\. .* commit, run git -C ".*merge" switch --detach/);
   writeFileSync(join(tree, 'a.md'), 'merged\n');
   f.git(['commit', '-am', 'merged'], { cwd: tree });
-  f.git(['worktree', 'remove', tree]);
+  f.git(['-C', tree, 'switch', '--detach']);
   f.layer(['on', 'ai']);
   f.layer(['commit', 'ai', '-am', 'mine']);
   assert.deepEqual([f.git(['show', 'layer/ai:a.md']), f.git(['show', 'layer/ai:b.md'])], ['merged\n', 'mine\n']);
@@ -87,6 +110,20 @@ function hookAndLayer(f: Fixture, script: string): void {
 }
 test('a commit hook that adds everything does not put the project in the layer', () => inRepo(f => hookAndLayer(f, 'git add -A')));
 test('a commit hook that puts new files aside does not take the project off the disk', () => inRepo(f => hookAndLayer(f, 'set -e\ngit stash push -q --keep-index --include-untracked\ntest -f app/base.txt\ngit stash pop -q')));
+
+test('a commit hook that cleans the folder does not delete the project', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  f.write('app/base.txt', 'edited\n');
+  f.write('app/new.txt', 'new\n');
+  f.write('a.md', 'two\n');
+  for (const option of ['-fdXq', '-fdq', '-fdxq']) {
+    hook(f, `git clean ${option}`);
+    const refused = f.layer(['commit', 'ai', '-am', 'two'], { ok: false });
+    assert.match(refused.stderr, /git clean is not allowed in a hook of git layer commit/, option);
+    assert.notEqual(refused.status, 0, option);
+    assert.deepEqual([f.read('app/base.txt'), f.read('app/new.txt'), f.read('a.md')], ['edited\n', 'new\n', 'two\n'], option);
+  }
+}));
 
 test('what the user puts in a folder with the name of a file of the layer is seen by Git', () => inRepo(f => {
   branch(f, 'other', { 'tools/run.sh': 'other\n' });
@@ -112,6 +149,18 @@ test('files behind a link to another folder do not enter the layer', { skip: !wi
   assert.deepEqual(readdirSync(shared), ['skill.md']);
 }));
 
+test('a folder of the layer that becomes a link keeps its files', { skip: !windows }, () => inRepo(f => {
+  seed(f, 'ai', { 'docs/a.md': 'a\n', 'docs/b.md': 'b\n' });
+  const outside = join(dirname(f.root), 'outside');
+  renameSync(join(f.root, 'docs'), outside);
+  symlinkSync(outside, join(f.root, 'docs'), 'junction');
+  f.write('docs/a.md', 'edited\n');
+  assert.match(f.layer(['add', 'ai', 'docs/a.md'], { ok: false }).stderr, /'docs' is a link to another folder/);
+  f.write('docs/a.md', 'a\n');
+  f.layer(['off', 'ai']);
+  assert.deepEqual(readdirSync(outside).sort(), ['a.md', 'b.md']);
+}));
+
 test('cleaning the history of HEAD does not turn the layer off', () => inRepo(f => {
   seed(f, 'ai', { 'a.md': 'one\n' });
   f.layer(['off', 'ai']);
@@ -130,7 +179,7 @@ test('cleaning the history of HEAD does not turn the layer off', () => inRepo(f 
   assert.deepEqual([active, paths(staged)], [true, ['a.md']]);
 }));
 
-test('an update says which files it could not replace, and the next commit does not undo it', { skip: !windows }, async () => {
+test('an update that cannot replace a file says which one and changes nothing', { skip: !windows }, async () => {
   const f = fixture();
   seed(f, 'ai', { 'd/a.md': 'one\n', 'b.md': 'one\n', 'gone.md': 'one\n' });
   const tree = join(dirname(f.root), 'colleague');
@@ -140,17 +189,22 @@ test('an update says which files it could not replace, and the next commit does 
   f.git(['commit', '-am', 'colleague'], { cwd: tree });
   f.git(['worktree', 'remove', tree]);
   await held(f, 'd/a.md', () => {
-    for (const time of ['first', 'second']) {
+    for (const edit of ['one\n', 'mine\n']) {
+      f.write('b.md', edit);
       const update = f.layer(['on', 'ai'], { ok: false });
-      assert.match(update.stderr, /was updated, but these files could not be replaced: d\/a\.md\. Close the program/, time);
-      assert.equal(update.status, 1, time);
+      assert.match(update.stderr, /could not be replaced: d\/a\.md\. Close the program[^]*Layer ai was not updated/, edit);
+      assert.equal(update.status, 1, edit);
+      assert.deepEqual([f.read('d/a.md'), f.read('b.md'), f.read('gone.md'), f.git(['stash', 'list'])], ['one\n', edit, 'one\n', ''], edit);
+      const { outdated, interrupted, hidden } = state(f, 'ai');
+      assert.deepEqual([outdated, interrupted, hidden], [true, false, []], edit);
+      assert.equal(f.git(['status', '--porcelain']), '', edit);
     }
-    f.write('b.md', 'mine\n');
-    f.layer(['commit', 'ai', '-am', 'mine']);
-    assert.equal(f.git(['show', 'layer/ai:d/a.md']), 'theirs\n');
+    assert.match(f.layer(['commit', 'ai', '-am', 'mine'], { ok: false }).stderr, /has new commits; run git layer on ai/);
   });
   f.layer(['on', 'ai']);
   assert.deepEqual([f.read('d/a.md'), f.read('b.md'), existsSync(join(f.root, 'gone.md'))], ['theirs\n', 'mine\n', false]);
+  f.layer(['commit', 'ai', '-am', 'mine']);
+  assert.equal(f.git(['show', 'layer/ai:d/a.md']), 'theirs\n');
   assert.deepEqual([state(f, 'ai').modified, state(f, 'ai').hidden], [[], []]);
   await held(f, 'd/a.md', () => assert.match(f.layer(['off', 'ai'], { ok: false }).stderr, /was not fully deactivated; run git layer off ai again/));
   f.layer(['off', 'ai']);
@@ -246,7 +300,8 @@ for (const [edited, merged] of [['a.md', 'mine\n2\n3\n4\nfive\n'], ['z.md', '1\n
     f.write(edited, f.read(edited).replace('1', 'mine'));
     smudge('false');
     const failed = f.layer(['on', 'ai'], { ok: false });
-    assert.match(failed.stderr, /smudge filter up failed[^]*run git layer on ai again/);
+    assert.match(failed.stderr, /smudge filter up failed[^]*was not updated[^]*run git layer on ai again/);
+    assert.deepEqual([f.read(edited).startsWith('mine'), f.git(['stash', 'list']), state(f, 'ai').interrupted], [true, '', false]);
     smudge('tr A-Z a-z');
     f.layer(['on', 'ai']);
     assert.deepEqual(['a.md', 'k.sec', 'new.md'].map(path => f.read(path)), [merged, 'two\n', 'new\n']);
@@ -310,4 +365,20 @@ test('a layer that cannot follow branch switches says so', () => inRepo(f => {
   rmSync(lock);
   assert.equal(f.layer(['on', 'ai'], { ok: false }).stderr, '');
   assert.match(f.git(['config', 'hook.gitlayer.command']), /after-switch/);
+}));
+
+test('the suggested commands work in the folder where the user is', () => inRepo(f => {
+  f.write('web/CLAUDE.md', 'web\n');
+  f.git(['add', '.']);
+  f.git(['commit', '-m', 'web']);
+  seed(f, 'ai', { 'CLAUDE.md': 'one\n' });
+  pull(f, { 'CLAUDE.md': 'theirs\n' });
+  f.write('CLAUDE.md', 'mine\n');
+  f.write('web/CLAUDE.md', 'edited\n');
+  const web = join(f.root, 'web');
+  const conflict = f.layer(['on', 'ai'], { ok: false, cwd: web });
+  const command = /To give up your edits instead: git layer (.*)/.exec(conflict.stderr)?.[1] ?? '';
+  assert.equal(command, 'restore ai --staged --worktree ../CLAUDE.md');
+  f.layer(command.split(' '), { cwd: web });
+  assert.deepEqual([f.read('CLAUDE.md'), f.read('web/CLAUDE.md')], ['theirs\n', 'edited\n']);
 }));
