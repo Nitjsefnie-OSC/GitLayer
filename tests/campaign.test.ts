@@ -270,3 +270,14 @@ test('a file inside a submodule is not taken for one of the project', () => inRe
     assert.match(f.layer(['add', 'ai', path], { ok: false }).stderr, /is in another repository, sub\. Use git layer inside that folder/);
   }
 }));
+
+test('adding a folder says when nothing there can enter the layer', () => inRepo(f => {
+  f.write('.gitignore', 'build/\n');
+  f.git(['add', '.']);
+  f.git(['commit', '-m', 'ignore']);
+  seed(f, 'ai', { 'notes/a.md': 'a\n' });
+  f.write('build/out.txt', 'out\n');
+  assert.match(f.layer(['add', 'ai', 'build']), /Nothing to add in build\. .*git layer add -f ai build/);
+  assert.doesNotMatch(f.layer(['add', 'ai', 'notes']), /Nothing/);
+  assert.match(f.layer(['add', '-f', 'ai', 'build']), /0 updated, 1 new/);
+}));
