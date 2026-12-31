@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::files::{self, PathSet, Stamp, absolute, exists, fold, join, look, place, stamp};
-use crate::git::{Repo, both, each, joined, myself, running};
+use crate::git::{Output, Repo, both, each, joined, myself, running};
 use crate::{Error, Result, fail, warn};
 
 const BEGIN: &[u8] = b"# >>> gitlayer";
@@ -2102,7 +2102,7 @@ impl GitLayer {
         if let Some(edits) = edits
             && self.same_project(&name).is_ok()
             && !self.in_the_way(at, &edits)?
-            && self.repo.git(["stash", "apply", "-q", "--index", &edits]).layer(&self.layers[at]).attempt()?.ok()
+            && self.apply(at, &edits, true)?.ok()
         {
             self.drop_stash(&edits)?;
             self.layers[at].files = read_files(&self.repo, &self.layers[at])?;
@@ -2189,8 +2189,7 @@ impl GitLayer {
             && !self.in_the_way(at, edits)?
         {
             self.same_project(&name)?;
-            // With the index, Git refuses to merge. The user can have asked for it in the configuration.
-            let applied = self.repo.git_with(&["stash.index=false"], ["stash", "apply", "-q", edits]).layer(&self.layers[at]).attempt()?;
+            let applied = self.apply(at, edits, false)?;
             self.layers[at].files = read_files(&self.repo, &self.layers[at])?;
             let merged = applied.ok() || !self.layers[at].files.conflicts.is_empty();
             // Stored before the original leaves, with a commit of its own: Git does not store the same one twice.
@@ -2209,6 +2208,47 @@ impl GitLayer {
         Ok(copy)
     }
 
+    /// `git stash apply` in the layer. With the index, Git refuses to merge, and the user can have asked for that in the
+    /// configuration.
+    fn apply(&self, at: usize, edits: &str, index: bool) -> Result<Output> {
+        let layer = &self.layers[at];
+        let mut ask = vec!["stash", "apply", "-q", edits];
+        if index {
+            ask.insert(3, "--index");
+        }
+        let apply = || self.repo.git_with(&["stash.index=false"], &ask).layer(layer).attempt();
+        let first = apply()?;
+        if first.ok() {
+            return Ok(first);
+        }
+        // Git also refuses to write over a file that only seems changed. Without it on disk, there is nothing in the way.
+        let changes = self.changes(at)?;
+        if changes.modified.iter().any(|item| item.status == 'U') {
+            return Ok(first);
+        }
+        let mut absent = Vec::new();
+        for item in changes.modified {
+            if self.as_written(at, &item.path)? {
+                files::remove(&self.on_disk(&item.path))?;
+                absent.push(item.path);
+            }
+        }
+        if absent.is_empty() {
+            return Ok(first);
+        }
+        let second = apply()?;
+        if second.ok() {
+            // What the edits delete stays deleted.
+            let kept = self.repo.git(["ls-tree", "-r", "--name-only", "-z", edits]).run()?.list();
+            let kept: HashSet<String> = kept.into_iter().collect();
+            absent.retain(|file| kept.contains(file));
+        }
+        let there: HashSet<String> = self.present(&absent)?.into_iter().collect();
+        absent.retain(|file| !there.contains(file));
+        self.write_files(at, &absent)?;
+        Ok(second)
+    }
+
     /// Some file in this entry of the stash was staged with one content and had another on disk. Git merges back only the second.
     fn two_versions(&self, edits: &str) -> Result<bool> {
         let names = |from: &str, to: &str| self.repo.git(["diff", "--name-only", "--no-renames", "-z", from, to]).run();
@@ -2225,7 +2265,9 @@ impl GitLayer {
             return Ok(true);
         }
         let (visible, hidden): (HashSet<&String>, HashSet<&String>) = (held.visible.iter().collect(), held.hidden.iter().collect());
-        let edited = self.repo.git(["diff", "--name-status", "--no-renames", "-z", &format!("{edits}^1"), edits]).run()?.list();
+        // The commit of a submodule is in its own folder, which nobody touched.
+        let ask = ["diff", "--name-status", "--no-renames", "--ignore-submodules=all", "-z", &format!("{edits}^1"), edits];
+        let edited = self.repo.git(ask).run()?.list();
         // The update can have changed only the capitals of a name. On Windows it is the same file, and Git merges it when it
         // sees that one comes from the other.
         let renamed = |file: &String| -> Result<bool> {
