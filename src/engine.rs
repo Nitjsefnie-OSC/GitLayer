@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::files::{self, PathSet, absolute, exists, fold, join, look, place};
-use crate::git::{Output, Repo, both, each, joined, running};
+use crate::git::{Repo, both, each, joined, running};
 use crate::{Error, Result, fail};
 
 const BEGIN: &[u8] = b"# >>> gitlayer";
@@ -1622,7 +1622,7 @@ impl GitLayer {
             folder.is_empty() || file.strip_prefix(folder.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         };
         let layer = &self.layers[at];
-        if selected.iter().any(inside) || layer.files.owned().any(inside) {
+        if selected.iter().any(inside) || layer.files.owned().filter(|file| !self.main.conflicts(file)).any(inside) {
             return Ok(());
         }
         let Some(found) = look(&self.on_disk(scope))? else { return fail(format!("Path '{given}' does not exist.")) };
