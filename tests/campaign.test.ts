@@ -878,11 +878,13 @@ test('an update says where the part of a file that a filter keeps out of Git is'
   f.write('note.nb', 'cell 2\nOUT mine\n');
   f.write('other.nb', 'cell\nOUT mine\n');
   const edited = f.layer(['on', 'ai'], { ok: false });
-  assert.equal(whole(f, 'note.nb', edited), 'cell 2\nOUT mine\n');
-  assert.doesNotMatch(edited.stderr, /keeps part of (a\.md|other\.nb)/);
-  assert.equal(f.read('other.nb'), 'cell\nOUT mine\n');
+  // Git compares the size first, so to it the second one is edited too.
+  assert.deepEqual([whole(f, 'note.nb', edited), whole(f, 'other.nb', edited)], ['cell 2\nOUT mine\n', 'cell\nOUT mine\n']);
+  assert.doesNotMatch(edited.stderr, /keeps part of a\.md/);
   f.layer(['restore', 'ai', '--staged', '--worktree', 'a.md', 'note.nb']);
   // Something of the user is in the way, and every file is written again.
+  f.write('other.nb', 'cell\nOUT mine\n');
+  f.layer(['add', 'ai', 'other.nb']);
   pull(f, { 'new.md': 'theirs\n' });
   f.write('new.md', 'mine\n');
   assert.equal(whole(f, 'other.nb', f.layer(['on', 'ai'], { ok: false })), 'cell\nOUT mine\n');
