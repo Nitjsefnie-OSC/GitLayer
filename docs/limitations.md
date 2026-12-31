@@ -9,6 +9,7 @@ To regular Git, the files of a layer are ignored files, and **Git overwrites or 
 - **You switch to a branch that has the same path.** Git replaces the file. Run `git layer add` or commit first: what is staged comes back.
 - **You run `git clean -x` or `-X`.** Commit first; `git layer restore <name> .` brings back what was committed. `git clean` without them does not touch layers.
 - **You delete a worktree where a layer is on**, with `git worktree remove` or a program that does it. Run `git layer off` first.
+- **An `on` or `off` was interrupted and you switch branches before finishing it.** `git layer status` shows it. Run the same command again first.
 - **`git merge`, `git pull`, `git cherry-pick` or `git reset --hard` brings a file with the same path.** It is the same case as the branch switch, but without a message.
 
 ## Good to know

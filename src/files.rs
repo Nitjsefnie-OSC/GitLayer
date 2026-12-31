@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::fs::{self, File, Metadata};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use crate::{Error, Result};
 
@@ -222,6 +223,19 @@ pub fn replace(path: &str, content: &[u8]) -> Result<()> {
         remove(&draft)?;
     }
     Ok(())
+}
+
+/// Tells whether a file is still the same: when it was written, and its size.
+pub type Stamp = (SystemTime, u64);
+
+pub fn stamp(path: &str) -> Result<Option<Stamp>> {
+    let Some(data) = look(path)? else { return Ok(None) };
+    Ok(Some((done(path, data.modified())?, data.len())))
+}
+
+/// Whether a folder has nothing inside.
+pub fn is_empty(path: &str) -> Result<bool> {
+    Ok(done(path, fs::read_dir(disk(path)))?.next().is_none())
 }
 
 /// Copies the file, its time included, and returns the content. By the time of its index, Git knows which files may have
