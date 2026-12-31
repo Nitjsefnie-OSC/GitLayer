@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { fixture, gitExe, inRepo, paths, seed, state, type Fixture } from './helpers.ts';
+import { fixture, gitExe, inRepo, paths, seed, state, type Fixture, type GitLayerStatus, type LayerStatus } from './helpers.ts';
 
 function second(f: Fixture): string {
   const tree = join(dirname(f.root), 'second');

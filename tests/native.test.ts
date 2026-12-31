@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { appendFileSync, existsSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { inRepo, paths, seed, snapshot, state, unchangedMain, type Fixture } from './helpers.ts';
+import { inRepo, paths, seed, snapshot, state, unchangedMain, type Fixture, type GitLayerStatus, type LayerStatus } from './helpers.ts';
 
 const sibling = (f: Fixture, name: string): string => join(dirname(f.root), name);
 const statusAt = (f: Fixture, cwd: string): string => f.layer(['status'], { cwd });
