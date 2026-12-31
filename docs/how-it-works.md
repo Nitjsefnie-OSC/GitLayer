@@ -58,12 +58,12 @@ If the process dies halfway, a mark stays in the context and the layer refuses o
 
 ## Speed
 
-Measured on 29 December 2026 on Windows 11 with an Intel i7-9700KF, as the time of the whole command, including the start of Node.js. Median of 3. They are from before the branch switch hook existed.
+Measured on 31 December 2026 on Windows 11 with an Intel i7-9700KF and Git 2.56, as the time of the whole command. Median of 7, 5 and 3 repetitions. Almost all of it is Git working.
 
-| Files in the layer | `on` | `off` | `add` | `commit` |
-| ---: | ---: | ---: | ---: | ---: |
-| 10 | 0.49 s | 0.47 s | 0.58 s | 0.56 s |
-| 1,000 | 0.77 s | 0.80 s | 1.10 s | 1.05 s |
-| 10,000 | 2.43 s | 2.91 s | 5.52 s | 2.13 s |
+| Files in the layer | `on` | `off` | `add` | `commit` | `status` |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 0.50 s | 0.46 s | 0.44 s | 0.43 s | 0.29 s |
+| 1,000 | 0.63 s | 0.57 s | 0.93 s | 0.83 s | 0.26 s |
+| 10,000 | 2.16 s | 2.15 s | 6.05 s | 0.93 s | 0.40 s |
 
-Regular `git status` with a layer of 10,000 files on took 0.08 s.
+Regular `git status` with a layer of 10,000 files on took 0.08 s, measured two days before.
