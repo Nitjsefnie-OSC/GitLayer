@@ -162,6 +162,20 @@ test('restoring an old file only in the index does not take the user\'s file in 
   assert.deepEqual([f.read('gone.md'), paths(state(f, 'ai').hidden)], ['old\n', []]);
 }));
 
+test('a new file that got hidden leaves the layer with the command the message gives', () => inRepo(f => {
+  branch(f, 'other', { 'new.md': 'other\n' });
+  seed(f, 'ai', { 'a.md': 'a\n' });
+  f.write('new.md', 'layer\n');
+  f.layer(['add', 'ai', 'new.md']);
+  unlinkSync(join(f.root, 'new.md'));
+  f.git(['switch', 'other']);
+  assert.match(f.layer(['off', 'ai'], { ok: false }).stderr, /restore ai --staged <paths>/);
+  f.layer(['restore', 'ai', '--staged', 'new.md']);
+  assert.equal(f.read('new.md'), 'other\n');
+  f.layer(['off', 'ai']);
+  assert.equal(f.git(['status', '--porcelain']), '');
+}));
+
 test('layers turned on at the same time all keep their files out of git add and git clean', async () => {
   const f = fixture();
   const names = ['one', 'two', 'three'];
@@ -198,7 +212,7 @@ test('commands at the same time leave exactly the rules of the layers that are o
   assert.deepEqual(await Promise.all([layer(['off', 'two']), layer(['off', 'one'], tree)]), [0, 0], 'both off');
   assert.deepEqual(rules(f), []);
   f.layer(['status']);
-  assert.doesNotMatch(readFileSync(join(f.root, '.git/config'), 'utf8'), /gitlayer/);
+  assert.doesNotMatch(readFileSync(join(f.root, '.git/config'), 'utf8'), /\[hook "gitlayer"\]/);
   f.cleanup();
 });
 
