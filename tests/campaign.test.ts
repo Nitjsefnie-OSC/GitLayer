@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { branch, elsewhere, fixture, gitExe, inRepo, paths, pull, rules, seed, state, stopAt, type Fixture } from './helpers.ts';
@@ -278,14 +278,105 @@ test('an update goes back when somebody ends Git in the middle of a file', () =>
   const [a, b, c, lock] = ['a.md', 'b.md', 'new/c.md', '.git/worktrees/ai/index.lock'].map(path => join(f.root, path));
   mkdirSync(join(f.root, 'new'));
   writeFileSync(script, windows
-    ? `@echo off\r\necho %* | findstr /C:"checkout -q" >nul || goto run\r\ndel "${a}"\r\n<nul set /p="thei" > "${b}"\r\ntype nul > "${c}"\r\ntype nul > "${lock}"\r\nexit /b 1\r\n:run\r\n"${gitExe}" %*\r\n`
-    : `#!/bin/sh\ncase "$*" in *"checkout -q"*) rm "${a}"; printf thei > "${b}"; : > "${c}"; : > "${lock}"; exit 1;; esac\nexec "${gitExe}" "$@"\n`, { mode: 0o755 });
+    ? `@echo off\r\necho %* | findstr /C:"checkout -q" >nul || goto run\r\ntype nul > "${lock}"\r\ndel "${a}"\r\n<nul set /p="thei" > "${b}"\r\ntype nul > "${c}"\r\nexit /b 1\r\n:run\r\n"${gitExe}" %*\r\n`
+    : `#!/bin/sh\ncase "$*" in *"checkout -q"*) : > "${lock}"; rm "${a}"; printf thei > "${b}"; : > "${c}"; exit 1;; esac\nexec "${gitExe}" "$@"\n`, { mode: 0o755 });
   f.env.GIT_LAYER_GIT = script;
   assert.match(f.layer(['on', 'ai'], { ok: false }).stderr, /Layer ai was not updated/);
   f.env.GIT_LAYER_GIT = gitExe;
   assert.deepEqual([f.read('a.md'), f.read('b.md'), existsSync(join(f.root, 'new')), state(f, 'ai').modified], ['one\n', 'one\n', false, []]);
   f.layer(['on', 'ai']);
   assert.deepEqual([f.read('a.md'), f.read('b.md'), f.read('new/c.md'), state(f, 'ai').modified], ['theirs\n', 'theirs\n', 'theirs\n', []]);
+}));
+
+/** What an update leaves when the computer goes off: with the lock, Git had already started. */
+function died(f: Fixture, old: string, lock: boolean): void {
+  const admin = join(f.root, '.git/worktrees/ai');
+  copyFileSync(join(admin, 'index'), join(admin, 'layer-index'));
+  writeFileSync(join(admin, 'layer-busy'), `2147483647\n${old} ${f.git(['rev-parse', 'layer/ai']).trim()} update`);
+  if (lock) writeFileSync(join(admin, 'index.lock'), '');
+}
+const old = new Date('2026-01-01T12:00:00Z');
+
+for (const lock of [false, true]) {
+  test(`a file of the user that is the beginning of the new version is kept after an update that died ${lock ? 'in Git' : 'before Git'}`, () => inRepo(f => {
+    seed(f, 'ai', { 'a.md': '1\n2\n3\n' });
+    const before = f.git(['rev-parse', 'layer/ai']).trim();
+    pull(f, { 'a.md': '1\n2\n3\n4\n', 'own.env': 'KEY=1\nOTHER=2\n' });
+    f.write('a.md', '1\n2\n');
+    f.write('own.env', 'KEY=1\n');
+    for (const path of ['a.md', 'own.env']) utimesSync(join(f.root, path), old, old);
+    died(f, before, lock);
+    // The user took off the last line, and the new version has another one after it.
+    f.layer(['on', 'ai'], { ok: false });
+    assert.equal(f.git(['show', 'stash@{0}:a.md']), '1\n2\n');
+    assert.deepEqual([f.read('own.env'), state(f, 'ai').hidden], ['KEY=1\n', [{ path: 'own.env', by: 'untracked file' }]]);
+  }));
+}
+
+test('a file of the user that is the beginning of the version of the layer is kept after an on that died', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'a\n', 'own.env': 'KEY=1\nOTHER=2\n' });
+  f.layer(['off', 'ai']);
+  f.write('own.env', 'KEY=1\n');
+  utimesSync(join(f.root, 'own.env'), old, old);
+  f.layer(['on', 'ai']);
+  writeFileSync(join(f.root, '.git/worktrees/ai/layer-busy'), '2147483647\n');
+  f.layer(['on', 'ai']);
+  assert.equal(f.read('own.env'), 'KEY=1\n');
+  assert.deepEqual(state(f, 'ai').hidden, [{ path: 'own.env', by: 'untracked file' }]);
+}));
+
+test('a post-checkout hook that fails is not taken for an update that did not start', { skip: !windows }, async () => {
+  const f = fixture();
+  seed(f, 'ai', { 'a.md': 'one\n', 'h.md': 'one\n' });
+  pull(f, { 'a.md': 'theirs\n', 'h.md': 'theirs\n' });
+  writeFileSync(join(dirname(f.root), 'home/hooks/post-checkout'), '#!/bin/sh\necho no >&2\nexit 1\n', { mode: 0o755 });
+  await held(f, 'h.md', () => assert.match(f.layer(['on', 'ai'], { ok: false }).stderr, /could not be replaced: h\.md/));
+  assert.deepEqual([f.read('a.md'), f.read('h.md'), state(f, 'ai').modified, state(f, 'ai').outdated], ['one\n', 'one\n', [], true]);
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.read('a.md'), f.read('h.md'), state(f, 'ai').modified, state(f, 'ai').outdated], ['theirs\n', 'theirs\n', [], false]);
+  f.cleanup();
+});
+
+test('an update that fails keeps the file that has the name of a new one in other capitals', { skip: !windows }, () => inRepo(f => {
+  filter(f, true);
+  seed(f, 'ai', { 'k.sec': 'one\n', 'readme.md': 'one\n' });
+  const blob = (text: string): string => f.git(['hash-object', '-w', '--stdin'], { input: text }).trim();
+  const tree = f.git(['mktree'], { input: `100644 blob ${blob('new\n')}\tREADME.md\n100644 blob ${blob('TWO\n')}\tk.sec\n100644 blob ${blob('one\n')}\treadme.md\n` }).trim();
+  f.git(['update-ref', 'refs/heads/layer/ai', f.git(['commit-tree', tree, '-p', 'layer/ai', '-m', 'from Linux']).trim()]);
+  filter(f, false);
+  f.layer(['on', 'ai'], { ok: false });
+  assert.deepEqual([f.read('readme.md'), readdirSync(f.root).includes('readme.md'), state(f, 'ai').modified], ['one\n', true, []]);
+}));
+
+test('selecting the branch of the layer after an update that died leaves nothing behind', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
+  const before = f.git(['rev-parse', 'layer/ai']).trim();
+  pull(f, { 'a.md': 'theirs\n' });
+  died(f, before, false);
+  f.git(['switch', 'layer/ai']);
+  f.git(['switch', 'main']);
+  f.layer(['on', 'ai']);
+  assert.deepEqual([state(f, 'ai').active, f.read('a.md'), f.read('b.md'), f.git(['status', '--porcelain'])], [true, 'theirs\n', 'one\n', '']);
+}));
+
+test('a commit knows its own work when the branch moves while a hook runs after it', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
+  const blob = f.git(['hash-object', '-w', '--stdin'], { input: 'theirs\n' }).trim();
+  const script = join(dirname(f.root), 'home/hooks/post-commit');
+  writeFileSync(script, `#!/bin/sh
+rm "$0"
+export GIT_INDEX_FILE="$(pwd)/../other-index"
+git read-tree HEAD
+git update-index --add --cacheinfo 100644,${blob},b.md
+git update-ref refs/heads/layer/ai $(git commit-tree $(git write-tree) -p HEAD -m theirs)
+`, { mode: 0o755 });
+  f.write('a.md', 'mine\n');
+  f.layer(['commit', 'ai', '-am', 'mine']);
+  assert.equal(f.git(['log', '-1', '--format=%s', 'layer/ai']).trim(), 'theirs');
+  const { outdated, staged, modified } = state(f, 'ai');
+  assert.deepEqual([outdated, staged, modified], [true, [], []]);
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.read('a.md'), f.read('b.md'), state(f, 'ai').outdated], ['mine\n', 'theirs\n', false]);
 }));
 
 test('a commit that fails while the branch moves does not take the new commits for its own', () => inRepo(f => {
@@ -305,20 +396,48 @@ test('a commit that fails while the branch moves does not take the new commits f
   assert.equal(f.git(['show', '--name-only', '--format=', 'layer/ai']).trim(), 'a.md');
 }));
 
+/** As `git layer commit` leaves it when it dies with the editor open. */
+function waiting(f: Fixture): void {
+  writeFileSync(join(f.root, '.git/worktrees/ai/layer-base'), f.git(['rev-parse', 'layer/ai']).trim());
+  f.git([inContext(f), 'symbolic-ref', 'HEAD', 'refs/heads/layer/ai']);
+}
+
 test('a commit still waiting for its message goes to the branch, even when git layer died', () => inRepo(f => {
   seed(f, 'ai', { 'a.md': 'one\n' });
   f.write('a.md', 'mine\n');
   f.layer(['add', 'ai', '.']);
-  // As `git layer commit` leaves it while the editor is open.
-  writeFileSync(join(f.root, '.git/worktrees/ai/layer-base'), f.git(['rev-parse', 'layer/ai']).trim());
-  f.git([inContext(f), 'symbolic-ref', 'HEAD', 'refs/heads/layer/ai']);
+  waiting(f);
   f.layer(['status']);
   f.git([inContext(f), 'commit', '-m', 'mine']);
   assert.equal(f.git(['show', 'layer/ai:a.md']), 'mine\n');
   f.layer(['on', 'ai']);
   const { staged, modified, outdated } = state(f, 'ai');
   assert.deepEqual([staged, modified, outdated, f.read('a.md')], [[], [], false, 'mine\n']);
+  // Only the message changes: without pending changes, the layer lets go of the branch.
+  waiting(f);
+  f.layer(['status']);
+  f.git([inContext(f), 'commit', '--amend', '-m', 'better']);
+  f.layer(['status']);
+  assert.equal(f.git(['log', '-1', '--format=%s', 'layer/ai']).trim(), 'better');
+  assert.equal(state(f, 'ai').outdated, false);
   f.git(['switch', 'layer/ai']);
+}));
+
+test('a commit still waiting for its message when git layer died and the branch moved stays as a pending change', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
+  f.write('a.md', 'mine\n');
+  f.layer(['add', 'ai', '.']);
+  waiting(f);
+  pull(f, { 'b.md': 'theirs\n' });
+  f.layer(['status']);
+  f.git([inContext(f), 'commit', '-m', 'mine']);
+  const { staged, outdated } = state(f, 'ai');
+  assert.deepEqual([paths(staged), outdated], [['a.md'], true]);
+  assert.match(f.layer(['off', 'ai'], { ok: false }).stderr, /uncommitted changes: a\.md/);
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.read('a.md'), f.read('b.md')], ['mine\n', 'theirs\n']);
+  f.layer(['commit', 'ai', '-am', 'mine']);
+  assert.deepEqual([f.git(['show', 'layer/ai:a.md']), f.git(['show', 'layer/ai:b.md'])], ['mine\n', 'theirs\n']);
 }));
 
 test('an update that dies after it puts the edits aside keeps the staged version', () => inRepo(f => {

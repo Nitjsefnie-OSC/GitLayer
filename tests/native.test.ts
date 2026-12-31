@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { inRepo, paths, seed, snapshot, state, unchangedMain, type Fixture, type GitLayerStatus, type LayerStatus } from './helpers.ts';
@@ -140,6 +140,9 @@ test('an interrupted on or off can be run again until it finishes', () => inRepo
   unlinkSync(join(admin, 'index'));
   unlinkSync(join(f.root, 'b.md'));
   f.write('folder/c.md', '');
+  // Git stopped in the middle of this one, right after the others.
+  const time = statSync(join(f.root, 'a.md')).mtime;
+  utimesSync(join(f.root, 'folder/c.md'), time, time);
   f.layer(['on', 'ai']);
   for (const [path, text] of Object.entries(files)) assert.equal(f.read(path), text);
   assert.deepEqual(state(f, 'ai').modified, []);
