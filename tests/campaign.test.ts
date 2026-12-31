@@ -911,3 +911,21 @@ test('a second commit waits for the one that has the editor open', () => inRepo(
   f.layer(['commit', 'ai', '-am', 'first']);
   assert.equal(state(f, 'ai').modified.length, 0);
 }));
+
+test('a commit that Git makes without writing the index is finished by on', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  const index = join(f.root, '.git/worktrees/ai/index');
+  const script = join(dirname(f.root), 'home', windows ? 'commit.cmd' : 'commit.sh');
+  writeFileSync(script, windows
+    ? `@echo off\r\necho %* | findstr /C:"commit -am" >nul || goto run\r\ncopy /y "${index.replaceAll('/', '\\')}" "${script}.index" >nul\r\n"${gitExe}" %*\r\ncopy /y "${script}.index" "${index.replaceAll('/', '\\')}" >nul\r\nexit /b 128\r\n:run\r\n"${gitExe}" %*\r\n`
+    : `#!/bin/sh\ncase "$*" in *"commit -am"*) cp "${index}" "$0.index"; "${gitExe}" "$@"; cp "$0.index" "${index}"; exit 128;; esac\nexec "${gitExe}" "$@"\n`, { mode: 0o755 });
+  f.write('a.md', 'mine\n');
+  f.env.GIT_LAYER_GIT = script;
+  assert.equal(f.layer(['commit', 'ai', '-am', 'mine'], { ok: false }).status, 128);
+  f.env.GIT_LAYER_GIT = gitExe;
+  assert.equal(f.git(['show', 'layer/ai:a.md']), 'mine\n');
+  assert.equal(state(f, 'ai').outdated, true);
+  f.layer(['on', 'ai']);
+  const { staged, modified, outdated } = state(f, 'ai');
+  assert.deepEqual([staged, modified, outdated, f.read('a.md')], [[], [], false, 'mine\n']);
+}));
