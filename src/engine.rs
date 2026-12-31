@@ -2459,7 +2459,8 @@ impl GitLayer {
         let (moves, tip) = both(|| moves_of(&self.repo, &self.layers[at]), || self.repo.git(["rev-parse", &format!("refs/heads/layer/{name}")]).run());
         let moves = moves?;
         let since = moves.iter().position(|(_, done)| done == ATTACHED).unwrap_or(0);
-        let made = moves[..since].iter().find(|(_, done)| done.starts_with("commit"));
+        // Git can make the commit and fail to write the index. Then the layer stays where its index is, and `on` updates it.
+        let made = moves[..since].iter().find(|(_, done)| code == 0 && done.starts_with("commit"));
         let head = made.map_or_else(|| self.layers[at].head.clone(), |(commit, _)| commit.clone());
         files::write(&base, &head)?;
         mark_reserved(&self.layers[at], true)?;
