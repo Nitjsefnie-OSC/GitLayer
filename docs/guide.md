@@ -72,9 +72,13 @@ git worktree remove ../merge
 git layer on ai
 ```
 
+Until that folder is removed, `git layer commit` refuses: the merge would undo a commit it does not know about.
+
 ## Use a layer as a normal branch
 
-`git switch layer/ai` selects it like any other branch. It stops being a layer until you leave it and run `git layer on ai` again. If it has pending changes, Git refuses to switch until you commit them.
+`git switch layer/ai` selects it like any other branch. It stops being a layer until you leave it and run `git layer on ai` again.
+
+> **Run `git layer status` first.** If the layer has pending changes, Git then refuses to switch until you commit them. Without it, Git does not know about edits you have just made, and replaces them.
 
 ## Several worktrees
 
@@ -89,4 +93,6 @@ The same layer can be on in more than one worktree. After a commit in one, `git 
 | Files of the layer disappeared (`git clean -x`, or deleted by hand) | `git layer restore ai .` from the project's root folder |
 | You want to discard an edit | `git layer restore ai <file>` |
 | `git add -f` put a layer's file in the main branch | `git rm --cached <file>`, then `git layer on ai` |
+| An update could not replace a file | Close the program that has it open and run `git layer on ai` again |
+| The layer's branch was deleted | The command that `git layer off ai` shows |
 | The computer stopped in the middle of `on` or `off` | Run the same command again |

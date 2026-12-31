@@ -4,13 +4,20 @@ GitLayer is experimental. This page lists what is known, most important first.
 
 ## Where an edit can be lost
 
-To regular Git, the files of a layer are ignored files, and **Git overwrites or deletes ignored files without asking**. What is committed to the layer is always safe. What is only on disk can be lost when:
+To regular Git, the files of a layer are ignored files, and **Git overwrites or deletes ignored files without asking**. It has no way to mark one as "ask first". What is staged with `git layer add` or committed to the layer is safe. What is only on disk can be lost when:
 
-- **You switch to a branch that has the same path.** Git replaces the file. Run `git layer add` or commit first: what is staged comes back.
-- **You run `git clean -x` or `-X`.** Commit first; `git layer restore <name> .` brings back what was committed. `git clean` without them does not touch layers.
-- **You delete a worktree where a layer is on**, with `git worktree remove` or a program that does it. Run `git layer off` first.
+- **You switch to a branch that has the same path**, or that has a file where the layer has a folder. Run `git layer add` or commit first: what is staged comes back.
+- **You run `git switch layer/<name>` right after an edit.** Run `git layer status` first, and Git refuses.
+- **Another Git command brings the same path:** `merge` (also when you abort it), `pull`, `rebase`, `cherry-pick`, `revert`, `am`, `stash pop`, `reset --hard`, `checkout <commit> -- <file>` or `restore --source`. It is the same case as the branch switch, mostly without a message.
+- **You run `git clean -x` or `-X`.** Commit first; `git layer restore <name> .` brings back what was committed. `git clean` without them does not touch layers, except files that a `!` rule in a `.gitignore` shows to Git: with `.claude/*` and `!.claude/settings.json`, that file is not protected.
+- **You delete a worktree where a layer is on**, with `git worktree remove` or a program that does it. Run `git layer off` first. The same goes for `git submodule deinit` with a layer inside the submodule.
+- **You run `git sparse-checkout set` and leave out the folder of the layer.**
 - **An `on` or `off` was interrupted and you switch branches before finishing it.** `git layer status` shows it. Run the same command again first.
-- **`git merge`, `git pull`, `git cherry-pick` or `git reset --hard` brings a file with the same path.** It is the same case as the branch switch, but without a message.
+
+It can also happen to files that are not the layer's:
+
+- **In another worktree of the same repository.** The ignore rules are shared by all of them. A file of yours with a path that a layer has here is ignored there too, and Git does not warn before replacing it or deleting that worktree.
+- **An ignored file inside a folder of the layer**, such as `conf/mine.local`, when you switch to a branch where `conf` is a file. Git does it with any folder where everything is ignored.
 
 ## Good to know
 
@@ -21,11 +28,15 @@ To regular Git, the files of a layer are ignored files, and **Git overwrites or 
 - With a layer on, each switch to another commit also runs GitLayer, which makes it slower.
 - The hook needs a Git that reads hooks from its configuration. It was checked with 2.56. An older Git ignores it, and hidden files come back with `git layer on`.
 - `git worktree list` shows the layers that are on.
-- All the worktrees of a repository share the ignore rules. A path of a layer that is on in one of them is ignored in all.
 - `git layer restore` refuses to write where there is a file or folder that is not the layer's, and options of `git restore` that it does not know.
 - An update stops when a hidden file has a staged change, or when something of yours is where one of the layer's files was. The message says how to continue.
 - With more than 1,000 layer files, `core.untrackedCache=true` is written to the repository's configuration and stays there.
-- The paths of `git layer add` are literal, without globs.
+- The paths of `git layer add` are literal, without globs. Those of `git layer restore` and `commit` are Git's: `"[c].md"` also means `c.md`, and `":(literal)[c].md"` means only that file.
+- During `git layer commit`, the project's commit hooks see only the files of the layer, not the new files of the project.
+- On Windows, a folder with accents renamed only in capitals, such as `ação` to `AÇÃO`, stops being ignored until the next `git layer add`.
+- Windows refuses paths over 260 characters unless `core.longpaths` is `true`.
+- Do not edit the block between `# >>> gitlayer` and `# <<< gitlayer` in `.git/info/exclude`: rules of yours inside it are removed.
+- GitLayer does not say that a remote has new commits for a layer. Fetch them as the [guide](guide.md#share-a-layer) shows.
 
 ## Not tested yet
 

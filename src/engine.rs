@@ -460,41 +460,57 @@ fn read_layers(repo: &Repo, trees: &HashMap<String, Worktree>) -> Result<Vec<Act
         stubs.retain(|stub| trees.contains_key(&place(&stub.path)));
     }
     let mut repaired = None;
-    if stubs.iter().any(|stub| !trees.contains_key(&place(&stub.path))) {
+    let unknown = |stubs: &[Stub]| stubs.iter().any(|stub| !trees.contains_key(&place(&stub.path)));
+    if unknown(&stubs) {
+        let there = stubs.iter().map(is_there).collect::<Result<Vec<bool>>>()?;
+        let mut there = there.into_iter();
+        stubs.retain(|_| there.next().unwrap_or(false));
+    }
+    if unknown(&stubs) {
         // The repository folder was moved: Git itself rebuilds the absolute paths.
         repo.git(["worktree", "repair"].into_iter().chain(stubs.iter().map(|stub| stub.path.as_str()))).run()?;
         repaired = Some(read_worktrees(repo)?);
     }
     let known = repaired.as_ref().unwrap_or(trees);
-    let own = place(&join(&repo.git_dir, "layers"));
-    each(&stubs, |stub| -> Result<ActiveLayer> {
-        let (Some(entry), Some(admin)) = (known.get(&place(&stub.path)), context_of(&stub.path)?) else {
-            return fail(format!("Invalid layer context: {}", stub.path));
-        };
-        let mut layer = ActiveLayer {
-            name: stub.name.clone(),
-            stub: stub.path.clone(),
-            admin,
-            head: entry.head.clone(),
-            attached: !entry.branch.is_empty(),
-            here: place(&stub.base) == own,
-            files: Files::default(),
-            index: None,
-        };
-        let base = files::read_text(&join(&layer.admin, "layer-base"))?.unwrap_or_default();
-        if layer.attached && !base.is_empty() && base != layer.head && !is_committing(&layer)? {
-            // Somebody else moved the branch, as `git pull` can. The files and the index are still those of the old commit:
-            // compared with the new one, they would look like edits of the user that undo the work of the other person.
-            if !repo.read_only {
-                repo.git(["update-ref", "--no-deref", "HEAD", &base]).layer(&layer).run()?;
-            }
-            (layer.head, layer.attached) = (base, false);
-        }
-        layer.files = read_files(repo, &layer)?;
-        Ok(layer)
+    each(&stubs, |stub| match read_layer(repo, known, stub) {
+        // Another command turned it off while this one was reading.
+        Err(_) if !is_there(stub)? => Ok(None),
+        layer => layer.map(Some),
     })
     .into_iter()
+    .filter_map(Result::transpose)
     .collect()
+}
+
+fn is_there(stub: &Stub) -> Result<bool> {
+    exists(&join(&stub.path, ".git"))
+}
+
+fn read_layer(repo: &Repo, trees: &HashMap<String, Worktree>, stub: &Stub) -> Result<ActiveLayer> {
+    let (Some(entry), Some(admin)) = (trees.get(&place(&stub.path)), context_of(&stub.path)?) else {
+        return fail(format!("Invalid layer context: {}", stub.path));
+    };
+    let mut layer = ActiveLayer {
+        name: stub.name.clone(),
+        stub: stub.path.clone(),
+        admin,
+        head: entry.head.clone(),
+        attached: !entry.branch.is_empty(),
+        here: place(&stub.base) == place(&join(&repo.git_dir, "layers")),
+        files: Files::default(),
+        index: None,
+    };
+    let base = files::read_text(&join(&layer.admin, "layer-base"))?.unwrap_or_default();
+    if layer.attached && !base.is_empty() && base != layer.head && !is_committing(&layer)? {
+        // Somebody else moved the branch, as `git pull` can. The files and the index are still those of the old commit:
+        // compared with the new one, they would look like edits of the user that undo the work of the other person.
+        if !repo.read_only {
+            repo.git(["update-ref", "--no-deref", "HEAD", &base]).layer(&layer).run()?;
+        }
+        (layer.head, layer.attached) = (base, false);
+    }
+    layer.files = read_files(repo, &layer)?;
+    Ok(layer)
 }
 
 /// Marker left by an on/off that did not finish; without an index, activation never started writing files.
