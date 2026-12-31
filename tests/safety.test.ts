@@ -218,6 +218,32 @@ test('a command that stops halfway never leaves a file of the user as if it were
   safe('restore that ended');
 }));
 
+test('turning on that stops at the start does not put files of the branch at risk', () => inRepo(f => {
+  seed(f, 'ai', { 'notes.md': 'same\n', 'a.md': 'a\n' });
+  f.layer(['off', 'ai']);
+  branch(f, 'other', { 'notes.md': 'same\n' });
+  f.git(['switch', 'other']);
+  stopAt(f, '--skip-worktree', ['on', 'ai']);
+  f.layer(['off', 'ai']);
+  assert.equal(f.git(['status', '--porcelain']), '');
+  assert.equal(f.read('notes.md'), 'same\n');
+}));
+
+test('a folder of the user is not taken for a submodule of the layer', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'a\n' });
+  f.layer(['off', 'ai']);
+  const tree = join(dirname(f.root), 'other-ai');
+  f.git(['worktree', 'add', tree, 'layer/ai']);
+  f.git(['update-index', '--add', '--cacheinfo', `160000,${f.head()},sub`], { cwd: tree });
+  f.git(['commit', '-m', 'submodule'], { cwd: tree });
+  f.git(['worktree', 'remove', '--force', tree]);
+  f.write('sub/mine.txt', 'mine\n');
+  f.layer(['on', 'ai']);
+  assert.deepEqual([paths(state(f, 'ai').hidden), rules(f)], [['sub'], ['/a.md']]);
+  f.layer(['off', 'ai']);
+  assert.equal(f.read('sub/mine.txt'), 'mine\n');
+}));
+
 test('a commit without a hidden file does not take it out of the layer', () => inRepo(f => {
   branch(f, 'other', { 'notes.md': 'other\n' });
   seed(f, 'ai', { 'a.md': 'a\n' });
@@ -228,6 +254,10 @@ test('a commit without a hidden file does not take it out of the layer', () => i
   f.write('notes.md', 'mine\n');
   f.layer(['on', 'ai']);
   f.layer(['restore', 'ai', '--staged', '--source=HEAD~1', '.']);
+  assert.deepEqual([state(f, 'ai').staged, rules(f)], [[], ['/a.md']]);
+  // One piece at a time, Git reaches it anyway.
+  const refused = f.layer(['restore', 'ai', '--staged', '--source=HEAD~1', '-p'], { ok: false, input: 'y\n' });
+  assert.match(refused.stderr, /would take out of the layer files that are hidden now: notes\.md/);
   assert.deepEqual([state(f, 'ai').staged, rules(f)], [[], ['/a.md']]);
   assert.match(f.git(['switch', 'other'], { ok: false }).stderr, /would be overwritten/);
   assert.equal(f.read('notes.md'), 'mine\n');
@@ -243,6 +273,11 @@ test('the layer does not take the file of the branch in the place of one it dele
   f.layer(['add', 'ai', '.']);
   assert.deepEqual(state(f, 'ai').staged, [{ status: 'D', path: 'notes.md' }]);
   assert.match(f.layer(['add', 'ai', 'notes.md'], { ok: false }).stderr, /belongs to branch other/);
+  for (const args of [['notes.md'], ['--', '.'], ['*.md'], ['--pathspec-from-file=list']]) {
+    assert.match(f.layer(['commit', 'ai', '-m', 'message', ...args], { ok: false }).stderr, /The layer deleted 'notes\.md', and the file on disk now is not the layer's/, args.join(' '));
+  }
+  f.layer(['commit', 'ai', '-m', 'without notes.md']);
+  assert.deepEqual(f.files('layer/ai'), ['a.md']);
   assert.equal(f.read('notes.md'), 'edited in other\n');
 }));
 
@@ -291,6 +326,10 @@ test('commands at the same time leave exactly the rules of the layers that are o
   assert.deepEqual(await Promise.all([layer(['off', 'one']), layer(['on', 'one'], tree)]), [0, 0], 'off here, on there');
   assert.ok(['/both.md', '/one.md', '/two.md'].every(rule => rules(f).includes(rule)), rules(f).join());
   assert.deepEqual(await Promise.all([layer(['off', 'two']), layer(['off', 'one'], tree)]), [0, 0], 'both off');
+  assert.deepEqual(rules(f), []);
+  f.layer(['on', 'one']);
+  f.layer(['on', 'one'], { cwd: tree });
+  assert.deepEqual(await Promise.all([layer(['off', 'one']), layer(['off', 'one'], tree)]), [0, 0], 'the same layer off in both');
   assert.deepEqual(rules(f), []);
   f.layer(['status']);
   assert.doesNotMatch(readFileSync(join(f.root, '.git/config'), 'utf8'), /\[hook "gitlayer"\]/);
