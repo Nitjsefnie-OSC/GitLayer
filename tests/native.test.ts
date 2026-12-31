@@ -3,7 +3,6 @@ import { appendFileSync, existsSync, readFileSync, renameSync, symlinkSync, unli
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { inRepo, paths, seed, snapshot, state, unchangedMain, type Fixture } from './helpers.ts';
-import type { GitLayerStatus, LayerStatus } from '../src/core.ts';
 
 const sibling = (f: Fixture, name: string): string => join(dirname(f.root), name);
 const statusAt = (f: Fixture, cwd: string): string => f.layer(['status'], { cwd });
@@ -170,7 +169,7 @@ test('status --read-only shows the reconciled state without writing anything', (
   f.git(['commit', '-m', 'b on the branch']);
   f.write('a.md', '2\n');
   const admin = join(f.root, '.git/worktrees/ai');
-  const stored = (): string[] => ['index', 'HEAD', 'layer-head'].map(name => readFileSync(join(admin, name)).toString('hex')).concat(readFileSync(join(f.root, '.git/info/exclude'), 'utf8'));
+  const stored = (): string[] => ['index', 'HEAD', 'layer-head'].map(name => readFileSync(join(admin, name)).toString('hex')).concat(['info/exclude', 'config'].map(name => readFileSync(join(f.root, '.git', name), 'utf8')));
   const query = (): LayerStatus => (JSON.parse(f.layer(['status', '--json', '--read-only'])) as GitLayerStatus).layers.find(layer => layer.name === 'ai')!;
   const before = stored();
   const seen = query();
@@ -179,8 +178,9 @@ test('status --read-only shows the reconciled state without writing anything', (
   // Selected as a branch, the layer shows as inactive, but its context is only dropped by the next ordinary command.
   f.write('a.md', '1\n');
   f.git(['-c', 'hook.gitlayer.enabled=false', 'switch', 'layer/ai']);
+  const selected = stored();
   assert.deepEqual([query().active, query().selected], [false, true]);
-  assert.equal(existsSync(admin), true);
+  assert.deepEqual(stored(), selected);
   f.layer(['status']);
   assert.equal(existsSync(admin), false);
 }));
@@ -193,6 +193,22 @@ test('the user\'s own rules in info/exclude survive activating and deactivating'
   f.layer(['off', 'ai']);
   assert.equal(readFileSync(file, 'utf8'), '*.log\n/private\n');
   assert.equal(existsSync(`${file}.layer`), false);
+  // A rule written by an old editor, which is not UTF-8.
+  const latin = Buffer.from('/a\xe7\xe3o\r\n', 'latin1');
+  writeFileSync(file, latin);
+  f.layer(['on', 'ai']);
+  f.layer(['off', 'ai']);
+  assert.deepEqual(readFileSync(file), latin);
+}));
+
+test('a layer works where Git is set to write relative worktree paths', () => inRepo(f => {
+  f.git(['config', '--local', 'worktree.useRelativePaths', 'true']);
+  seed(f, 'ai', { 'ai/one.md': 'one\n' });
+  f.layer(['off', 'ai']);
+  assert.equal(existsSync(join(f.root, 'ai')), false);
+  f.layer(['on', 'ai']);
+  assert.equal(f.read('ai/one.md'), 'one\n');
+  assert.equal(f.git(['status', '--porcelain']), '');
 }));
 
 test('add refuses a path that is missing, ignored or on main, and stages nothing; -f includes the ignored one', () => inRepo(f => {

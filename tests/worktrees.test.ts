@@ -4,7 +4,6 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fixture, gitExe, inRepo, paths, seed, state, type Fixture } from './helpers.ts';
-import type { GitLayerStatus, LayerStatus } from '../src/core.ts';
 
 function second(f: Fixture): string {
   const tree = join(dirname(f.root), 'second');

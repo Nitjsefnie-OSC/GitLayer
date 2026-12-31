@@ -1,14 +1,32 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { FileChange, GitLayerStatus, LayerStatus } from '../src/core.ts';
 
 export const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+/** The folder of the program under test. */
+export const program = join(projectRoot, existsSync(join(projectRoot, 'bin')) ? 'bin' : 'target/release');
 export const gitExe = process.env.GIT_LAYER_GIT || (process.platform === 'win32' ? 'C:/Program Files/Git/cmd/git.exe' : 'git');
+
+/** The answer of `git layer status --json`. */
+export interface GitLayerStatus { layers: LayerStatus[] }
+export interface LayerStatus {
+  name: string;
+  active: boolean;
+  selected: boolean;
+  remotes: string[];
+  outdated: boolean;
+  interrupted: boolean;
+  files: string[];
+  staged: FileChange[];
+  modified: FileChange[];
+  conflicts: { path: string; deleted: boolean }[];
+  hidden: { path: string; by: string | null; onlyStaged?: true }[];
+}
+export interface FileChange { status: string; path: string }
 
 export interface FixtureCommandOptions {
   cwd?: string;
@@ -56,7 +74,7 @@ export function fixture(): Fixture {
     if (/^GIT_/i.test(key) || /^(HOME|USERPROFILE|XDG_CONFIG_HOME|PATH)$/i.test(key)) delete env[key];
   }
   Object.assign(env, {
-    PATH: join(projectRoot, 'bin') + delimiter + (process.env.PATH || process.env.Path || ''),
+    PATH: program + delimiter + (process.env.PATH || process.env.Path || ''),
     HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: home,
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(home, 'gitconfig'),
     GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat', GIT_EDITOR: 'false',
