@@ -1,7 +1,7 @@
 ---
 paths:
   - "src/**"
-  - "bin/**"
+  - "Cargo.toml"
 ---
 
 # Engine
@@ -26,9 +26,12 @@ Read `docs/how-it-works.md` before a change here. These are promises to the user
 
 ## Code
 
-- TypeScript that Node.js runs directly: no build, no enums or other syntax that needs one, no runtime dependencies.
+- Rust with only the standard library. A new dependency needs the owner's approval.
+- Every path goes through `files.rs`: full, with `/`, and turned into the literal Windows form only when the disk is touched. "Does not exist" is an answer; any other disk error is an error, never a free path.
+- Text of the user, such as `info/exclude`, is handled as bytes.
 - Call the official Git without a shell. Pass paths with `-z` or `--pathspec-from-file`, never by joining strings.
 - `status --read-only` must not write anything. The VS Code extension calls it in the background.
 - GitLayer's own Git commands run with `hook.gitlayer` disabled.
 - The hook never makes the user's command fail, and is silent when no layer changed.
-- Run independent Git commands together with `Promise.all`; do not add one to a common path without need.
+- Run independent Git commands together with `both` and `each`; do not add one to a common path without need.
+- `status --json`, the marker files and the stash names are read by other programs and by older versions. Do not change them lightly.

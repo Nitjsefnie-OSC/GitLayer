@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { isAbsolute, relative, resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '../..');
-const layers = { ai: ['.claude', 'AGENTS.md'], tests: ['tests'], benchmarks: ['benchmarks'] };
+const layers = { ai: ['.claude', 'AGENTS.md'], tests: ['tests', 'package.json', 'package-lock.json', 'tsconfig.json'], benchmarks: ['benchmarks'] };
 const windows = path => path.replace(/^\/([a-z])(?=\/|$)/i, '$1:');
 const inside = path => { const rest = relative(root, path); return !rest.startsWith('..') && !isAbsolute(rest); };
 
@@ -64,11 +64,11 @@ function judge(script, cwd) {
     const short = letters => args.some(arg => new RegExp(`^-[a-zA-Z]*[${letters}]`).test(arg));
     if (name === 'git' && args[0] === 'clean' && short('xX')) return ['deny', 'git clean -x deletes the files of this repository\'s layers, because Git sees them as ignored. Use git clean without -x and -X.'];
     if (name === 'git' && args[0] === 'push' && (short('f') || args.some(arg => /^(--force|--mirror|\+)/.test(arg)))) return ['deny', 'This repository never forces a push (AGENTS.md). If GitHub refused, fetch, look at what changed and talk to the owner.'];
-    if (name === 'git' && args[0] === 'add' && (short('f') || args.includes('--force'))) return ['deny', 'git add -f would put files of a layer in main. For a layer: node src/cli.ts add <name> <paths>. The layers skill has the details.'];
+    if (name === 'git' && args[0] === 'add' && (short('f') || args.includes('--force'))) return ['deny', 'git add -f would put files of a layer in main. For a layer: git layer add <name> <paths>. The layers skill has the details.'];
     if (name === 'git' && args[0] === 'add') {
       const files = misplaced(at, args.slice(1));
       const layer = Object.keys(layers).find(key => layers[key].some(path => files[0]?.startsWith(path)));
-      if (layer) return ['deny', `This would put new files of a layer in main: ${files.slice(0, 5).join(', ')}. First: node src/cli.ts add ${layer} ${layers[layer].join(' ')}`];
+      if (layer) return ['deny', `This would put new files of a layer in main: ${files.slice(0, 5).join(', ')}. First: git layer add ${layer} ${layers[layer].join(' ')}`];
     }
     if ((['npm', 'pnpm', 'yarn'].includes(name) && args.includes('benchmark')) || (name === 'node' && args.some(arg => /benchmark\.ts$/.test(arg)))) return ['ask', 'Speed measurement: confirm that the machine is free now.'];
   }

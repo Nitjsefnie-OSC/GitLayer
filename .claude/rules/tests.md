@@ -2,6 +2,7 @@
 paths:
   - "tests/**"
   - "benchmarks/**"
+  - "package.json"
 ---
 
 # Tests and benchmarks
@@ -13,7 +14,7 @@ paths:
 - A test that fails keeps its repository and prints the folder. Look at it before changing the test.
 - An old test that fails after a change in behaviour is a question, not an obstacle: was that promise meant to change?
 - Declare tests with `test('...'` at the start of a line. `tests/run.ts` finds them that way.
-- Tests never check speed. Benchmarks do, and only with the owner's approval.
+- Tests never check speed. Benchmarks do, in the machine's turn (`CLAUDE.local.md`).
 
 | File | Covers |
 | --- | --- |

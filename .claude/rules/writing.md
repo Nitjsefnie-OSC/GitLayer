@@ -1,7 +1,7 @@
 ---
 paths:
   - "**/*.md"
-  - "src/cli.ts"
+  - "src/main.rs"
 ---
 
 # Writing

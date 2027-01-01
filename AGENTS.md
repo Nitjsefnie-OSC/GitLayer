@@ -6,18 +6,18 @@ GitLayer uses a Git branch as a layer on top of the current branch: it puts the 
 
 1. **Never destroy a file of the user.** When in doubt, refuse and explain.
 2. **Do not recreate Git.** No features Git already has, no storage, journal or backup of our own.
-3. **Fast and simple.** No runtime dependencies. Every extra Git process costs time in every command.
+3. **Fast and simple.** One small program, without dependencies. Every extra Git process costs time in every command.
 4. **Nobody gets lost.** A message says what happened and the exact command to continue.
 
 ## Map
 
 | Where | What | Branch |
 | --- | --- | --- |
-| `src/core.ts`, `src/cli.ts`, `bin/` | Engine, commands and messages | `main` |
+| `src/`, `Cargo.toml` | The program, in Rust: `engine.rs`, and the commands and messages in `main.rs` | `main` |
 | `integrations/` | Browser script for GitHub, VS Code extension | `main` |
 | `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `docs/` | Documentation for people | `main` |
 | `.github/` | Tests on GitHub, Dependabot, forms | `main` |
-| `tests/` | Tests, and `run.ts`, which runs them in parallel | `layer/tests` |
+| `tests/`, `package.json` | Tests in TypeScript, and `run.ts`, which runs them in parallel | `layer/tests` |
 | `benchmarks/` | Speed measurements | `layer/benchmarks` |
 | `AGENTS.md`, `.claude/` | This file, rules, skills, agents and hook | `layer/ai` |
 
@@ -27,7 +27,7 @@ This repository uses its own layers. `git status` shows only `main`; run `git la
 
 Read the rule of the area. Claude Code loads it by itself; other agents should open it.
 
-- `src/`, `bin/`: `.claude/rules/engine.md`
+- `src/`: `.claude/rules/engine.md`
 - `tests/`, `benchmarks/`: `.claude/rules/tests.md`
 - `integrations/`: `.claude/rules/integrations.md`
 - any text or message: `.claude/rules/writing.md`
@@ -37,8 +37,9 @@ A change to the engine needs a test, and a review by the `data-safety-reviewer` 
 ## Commands
 
 ```powershell
-npm run check                 # types
-npm test                      # everything, in parallel
+cargo fmt; cargo clippy --all-targets -- -D warnings; cargo test
+npm run check                 # types of the tests
+npm test                      # builds the program and runs everything, in parallel
 npm test -- "part of a name"  # only some
 ```
 

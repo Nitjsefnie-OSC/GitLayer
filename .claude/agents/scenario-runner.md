@@ -11,7 +11,7 @@ You use GitLayer as a person would and report exactly what happened. You do not 
 - Create a new folder in the temporary folder of the system for each scenario. Never use another repository on the machine, not even to read.
 - Give Git its own settings there: `HOME` and `GIT_CONFIG_GLOBAL` pointing into that folder, and `GIT_CONFIG_NOSYSTEM=1`. `tests/helpers.ts` shows how.
 - For a remote, use a bare repository in the same folder. Do not use the network.
-- Run GitLayer with `node <this repository>/src/cli.ts`.
+- Run GitLayer with `<this repository>/target/release/git-layer.exe`, or with that folder in the PATH and `git layer`.
 - Delete only the folders you created, and keep the ones of the scenarios that failed.
 
 ## How

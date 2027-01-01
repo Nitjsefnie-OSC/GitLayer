@@ -5,17 +5,18 @@ description: Write, run or diagnose GitLayer's tests. Use when adding a test, wh
 
 # Testing
 
-The tests are in `layer/tests`. If `tests/` is missing: `node src/cli.ts on tests`.
+The tests are in `layer/tests`. If `tests/` is missing: `git layer on tests`.
 
 ## Run
 
 ```powershell
-npm run check                      # types, a few seconds
+npm run check                      # types of the tests, a few seconds
 npm test -- "part of a test name"  # while working
 npm test                           # everything, before finishing
+cargo test                         # paths, quotes and other small pieces
 ```
 
-The suite takes minutes, most of them waiting for Git, and longer when the machine is busy. Run it in the background and do something else. Do not start it twice at the same time.
+`npm test` builds the program first. The suite takes minutes, most of them waiting for Git, and longer when the machine is busy. Run it in the background and do something else. Do not start it twice at the same time.
 
 ## Write
 
