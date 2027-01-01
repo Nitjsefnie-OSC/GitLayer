@@ -1410,6 +1410,126 @@ test('Git LFS in a layer leaves nothing in the project and installs its hooks wh
   assert.deepEqual([f.read('m.bin'), readdirSync(f.root).sort(), f.git(['status', '--porcelain'])], ['content\n', ['.git', '.gitattributes', 'app', 'm.bin'], '']);
 }));
 
+/** The project had a file that is in the layer now, with a staged change, and an older branch edits it. */
+function moved(f: Fixture): void {
+  f.write('a.md', 'rule\n');
+  f.git(['add', '.']);
+  f.git(['commit', '-m', 'in the project']);
+  branch(f, 'older', { 'a.md': 'rule\nof the project\n' });
+  f.git(['rm', '-q', '--cached', 'a.md']);
+  f.git(['commit', '-m', 'to a layer']);
+  seed(f, 'ai', { 'a.md': 'rule\n' });
+  f.write('a.md', 'rule\nstaged\n');
+  f.layer(['add', 'ai', 'a.md']);
+}
+const given: [string, (f: Fixture) => void][] = [
+  ['a merge solved by deleting it', f => { f.git(['merge', 'older'], { ok: false }); f.git(['rm', '-q', 'a.md']); f.git(['commit', '-m', 'merged']); }],
+  ['a merge that was given up', f => { f.git(['merge', 'older'], { ok: false }); f.git(['merge', '--abort']); }],
+  ['a cherry-pick that was given up', f => { f.git(['cherry-pick', 'older'], { ok: false }); f.git(['cherry-pick', '--abort']); }],
+  ['a merge undone by reset', f => { f.git(['merge', 'older'], { ok: false }); f.git(['reset', '-q', '--hard']); }],
+];
+for (const [what, run] of given) test(`add does not delete the file that Git took away with ${what}`, () => inRepo(f => {
+  moved(f);
+  run(f);
+  assert.ok(!existsSync(join(f.root, 'a.md')));
+  f.write('notes.md', 'note\n');
+  f.layer(['add', 'ai', '.']);
+  assert.deepEqual(state(f, 'ai').staged, [{ status: 'M', path: 'a.md' }, { status: 'A', path: 'notes.md' }]);
+  f.layer(['commit', 'ai', '-am', 'note']);
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.read('a.md'), f.git(['show', 'layer/ai:a.md'])], ['rule\nstaged\n', 'rule\nstaged\n']);
+}));
+
+test('what a merge left of the project on disk does not replace what is staged in the layer', () => inRepo(f => {
+  moved(f);
+  f.git(['merge', 'older'], { ok: false });
+  f.git(['rm', '-q', '--cached', 'a.md']);
+  f.git(['commit', '-m', 'merged']);
+  assert.equal(f.read('a.md'), 'rule\nof the project\n');
+  assert.deepEqual(state(f, 'ai').hidden, [{ path: 'a.md', by: 'untracked file' }]);
+  f.layer(['commit', 'ai', '-am', 'mine']);
+  assert.deepEqual([f.git(['show', 'layer/ai:a.md']), f.git(['status', '--porcelain'])], ['rule\nstaged\n', '?? a.md\n']);
+}));
+
+test('add and commit say what they delete, and where its staged change is', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
+  for (const [file, args] of [['a.md', ['add', 'ai', '.']], ['b.md', ['commit', 'ai', '-am', 'deleted']]] as const) {
+    f.write(file, 'staged\n');
+    f.layer(['add', 'ai', file]);
+    rmSync(join(f.root, file));
+    const { status, stdout, stderr } = f.layer([...args], { ok: false });
+    const content = new RegExp(`${file.replace('.', '\\.')}: what was staged is not on disk[^]*git cat-file blob ([0-9a-f]+)`).exec(stderr)?.[1];
+    assert.ok(status === 0 && content, stderr);
+    assert.equal(f.git(['cat-file', 'blob', content]), 'staged\n');
+    if (file === 'a.md') {
+      assert.match(stdout, /^ai: 0 updated, 0 new files staged\n  Deleted from the layer[^]*: a\.md\n.*git layer restore ai --staged --worktree a\.md$/m);
+      f.layer(['restore', 'ai', '--staged', '--worktree', 'a.md']);
+      assert.equal(f.read('a.md'), 'one\n');
+    }
+  }
+}));
+
+test('a new file does not take a hidden file out of the layer to have its place', () => inRepo(f => {
+  branch(f, 'theirs', { 'notes/plan.md': 'project\n', conf: 'project\n' });
+  seed(f, 'ai', { notes: 'one\n', 'conf/a.md': 'one\n', 'b.md': 'one\n' });
+  f.write('notes', 'staged\n');
+  f.layer(['add', 'ai', 'notes']);
+  f.git(['switch', 'theirs']);
+  f.write('notes/new.md', 'new\n');
+  f.write('b.md', 'two\n');
+  assert.match(f.layer(['add', 'ai', '.']), /1 updated, 0 new files staged\n  Not added, because a hidden file of the layer has the same place.*: notes\/new\.md/);
+  assert.match(f.layer(['add', 'ai', 'notes/new.md'], { ok: false }).stderr, /is in the place of a hidden file of the layer/);
+  f.git(['rm', '-q', 'conf']);
+  f.git(['commit', '-m', 'free']);
+  f.write('conf', 'mine\n');
+  f.layer(['add', 'ai', '.']);
+  const status = f.layer(['status']);
+  assert.match(status, /Files of yours are in the place of the layer's: conf\/a\.md/);
+  assert.doesNotMatch(status, /To put yours in the layer/);
+  f.layer(['commit', 'ai', '-m', 'mine']);
+  assert.deepEqual([f.files('layer/ai'), f.git(['show', 'layer/ai:notes'])], [['b.md', 'conf/a.md', 'notes'], 'staged\n']);
+}));
+
+test('what was staged in a worktree that was deleted stays in a commit', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  const other = join(dirname(f.root), 'other');
+  for (const staged of [true, false]) {
+    f.git(['worktree', 'add', '-q', '--detach', other]);
+    f.layer(['on', 'ai'], { cwd: other });
+    if (staged) {
+      writeFileSync(join(other, 'a.md'), 'staged\n');
+      f.layer(['add', 'ai', 'a.md'], { cwd: other });
+    }
+    f.git(['worktree', 'remove', other]);
+    const kept = /was deleted with changes staged in layer ai\..*git show "(.+?)"/.exec(f.layer(['status'], { ok: false }).stderr)?.[1];
+    assert.equal(kept, staged ? 'refs/gitlayer/ai/worktrees/other/edits' : undefined);
+    assert.equal(f.git(['show', 'refs/gitlayer/ai/worktrees/other/edits:a.md']), 'staged\n');
+    assert.equal(f.git(['worktree', 'list']).trim().split('\n').length, 2);
+  }
+}));
+
+test('a file in conflict that a branch replaced can be brought back', () => inRepo(f => {
+  branch(f, 'theirs', { 'a.md': 'project\n' });
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  f.write('a.md', 'mine\n');
+  pull(f, { 'a.md': 'theirs\n' });
+  f.layer(['on', 'ai'], { ok: false });
+  assert.match(f.git(['switch', 'theirs'], { ok: false }).stderr, /Layer ai: theirs has its own version of a\.md, which was in conflict/);
+  f.git(['switch', 'main']);
+  const status = f.layer(['status']);
+  assert.match(status, /not on disk[^]*: a\.md\n.*git layer restore ai --merge a\.md\n.*git stash show -p "refs\/gitlayer\/ai\/edits"/);
+  assert.doesNotMatch(status, /To finish/);
+  f.layer(['restore', 'ai', '--merge', 'a.md']);
+  assert.match(f.read('a.md'), /<<<<<<< .*\ntheirs\n=======\nmine\n>>>>>>> /);
+  assert.match(f.layer(['status']), /To finish/);
+}));
+
+test('create, on and off take one layer', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  for (const command of ['create', 'on', 'off']) assert.match(f.layer([command, 'ai', 'tests'], { ok: false }).stderr, /takes the name of one layer/);
+  assert.equal(state(f, 'ai').active, true);
+}));
+
 test('the command suggested for an ignored file takes only that file', () => inRepo(f => {
   f.write('.gitignore', '.env\n*.local.md\n');
   f.git(['add', '.']);
