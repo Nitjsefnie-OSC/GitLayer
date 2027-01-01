@@ -590,13 +590,19 @@ fn read_layers(repo: &Repo, trees: &HashMap<String, Worktree>) -> Result<Vec<Act
         stubs.retain(|stub| trees.contains_key(&place(&stub.path)));
     }
     let mut repaired = None;
-    let unknown = |stubs: &[Stub]| stubs.iter().any(|stub| !trees.contains_key(&place(&stub.path)));
-    if unknown(&stubs) {
+    let unknown = |stubs: &[Stub], trees: &HashMap<String, Worktree>| stubs.iter().any(|stub| !trees.contains_key(&place(&stub.path)));
+    if unknown(&stubs, trees) {
         let there = stubs.iter().map(is_there).collect::<Result<Vec<bool>>>()?;
         let mut there = there.into_iter();
         stubs.retain(|_| there.next().unwrap_or(false));
     }
-    if unknown(&stubs) {
+    if unknown(&stubs, trees) {
+        for stub in stubs.iter().filter(|stub| !trees.contains_key(&place(&stub.path))) {
+            link_here(repo, stub)?;
+        }
+        repaired = Some(read_worktrees(repo)?);
+    }
+    if unknown(&stubs, repaired.as_ref().unwrap_or(trees)) {
         // The repository folder was moved: Git itself rebuilds the absolute paths.
         let done = repo.git(["worktree", "repair"].into_iter().chain(stubs.iter().map(|stub| stub.path.as_str()))).attempt()?;
         if !done.ok() {
@@ -625,6 +631,22 @@ fn read_layers(repo: &Repo, trees: &HashMap<String, Worktree>) -> Result<Vec<Act
     // When a path is free again, the layer that is on for longer comes first.
     dated.sort_by(|(time, layer), (other_time, other)| (time, &layer.name).cmp(&(other_time, &other.name)));
     Ok(dated.into_iter().map(|(_, layer)| layer).collect())
+}
+
+/// In a copy of the project, or when another project took the place where this one was, the folder of the context points at the
+/// context of the other one. `git worktree repair` would link the other one, and its worktrees, to this project. So the two
+/// links are made here, in an order that leaves the rest to that command if this ends in the middle.
+fn link_here(repo: &Repo, stub: &Stub) -> Result<()> {
+    let Some(theirs) = context_of(&stub.path)? else { return Ok(()) };
+    let own = join(&join(&repo.common_dir, "worktrees"), theirs.rsplit('/').next().unwrap_or_default());
+    if place(&theirs) == place(&own) || !exists(&theirs)? || !exists(&own)? {
+        return Ok(());
+    }
+    // In one step, also because on Windows Git hides this file, and then it cannot be written again.
+    let link = join(&own, "layer-link");
+    files::write(&link, format!("gitdir: {own}\n"))?;
+    files::take_place(&link, &join(&stub.path, ".git"))?;
+    files::write(&join(&own, "gitdir"), format!("{}/.git\n", stub.path))
 }
 
 /// Git writes this file when the layer is turned on, and never again.
