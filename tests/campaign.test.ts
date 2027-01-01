@@ -1376,16 +1376,96 @@ for (const [args, place, when] of [
   }));
 }
 
-test('a commit that took the file of another branch says how to put back the one of the layer', () => inRepo(f => {
+for (const other of ['switch', 'merge --ff-only']) {
+  test(`a commit that took the files of the project during a ${other} says how to put back the ones of the layer`, () => inRepo(f => {
+    branch(f, 'theirs', { 'a.md': 'project\n', 'new.md': 'project\n' });
+    seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
+    f.write('new.md', 'mine, in no commit\n');
+    f.layer(['add', 'ai', 'new.md']);
+    f.write('b.md', 'two\n');
+    const { stderr } = meanwhile(f, 'commit -am', `-c hook.gitlayer.enabled=false ${other} theirs`, ['commit', 'ai', '-am', 'mine']);
+    const command = /files of the project: a\.md, new\.md\.\n.*git layer (restore ai .+)\n/.exec(stderr)?.[1];
+    assert.ok(command, stderr);
+    f.layer(command.split(' '));
+    f.layer(['commit', 'ai', '-m', 'correct']);
+    const now = ['a.md', 'b.md', 'new.md'].map(file => f.git(['show', `layer/ai:${file}`]));
+    assert.deepEqual([now, f.read('a.md')], [['one\n', 'two\n', 'mine, in no commit\n'], 'project\n']);
+  }));
+}
+
+for (const [command, place] of [['add', 'ls-files --others'], ['add', 'add -A -f'], ['commit', 'var GIT_EDITOR']] as const) {
+  test(`${command} stops when a merge brings a file of the layer, seen at ${place}`, () => inRepo(f => {
+    branch(f, 'theirs', { 'a.md': 'project\n' });
+    seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
+    f.write('b.md', 'two\n');
+    const { status, stderr } = meanwhile(f, place, 'merge --ff-only theirs', [command, 'ai', ...(command === 'add' ? ['.'] : ['-am', 'mine'])]);
+    assert.deepEqual([status, /has just received files that are also the layer's: a\.md/.test(stderr)], [1, true], stderr);
+    f.layer(['commit', 'ai', '-am', 'mine']);
+    assert.deepEqual([f.git(['show', 'layer/ai:a.md']), f.git(['show', 'layer/ai:b.md'])], ['one\n', 'two\n']);
+  }));
+}
+
+test('add notices a switch in a repository that stores the branches in reftable', () => inRepo(f => {
+  f.git(['refs', 'migrate', '--ref-format=reftable']);
+  branch(f, 'theirs', { 'a.md': 'project\n' });
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  const { status } = meanwhile(f, 'add -A -f', '-c hook.gitlayer.enabled=false switch theirs', ['add', 'ai', 'a.md']);
+  assert.deepEqual([status, paths(state(f, 'ai').staged)], [1, []]);
+}));
+
+test('add does not undo what the hook did after a switch at the same moment', () => inRepo(f => {
   branch(f, 'theirs', { 'a.md': 'project\n' });
   seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
+  f.write('a.md', 'staged\n');
+  f.layer(['add', 'ai', 'a.md']);
+  f.git(['switch', 'theirs']);
   f.write('b.md', 'two\n');
-  const { stderr } = meanwhile(f, 'commit -am', '-c hook.gitlayer.enabled=false switch theirs', ['commit', 'ai', '-am', 'mine']);
-  const command = /files of that branch: a\.md\.\n.*git layer (restore ai .+)\n/.exec(stderr)?.[1];
-  assert.ok(command, stderr);
-  f.layer(command.split(' '));
-  f.layer(['commit', 'ai', '-m', 'correct']);
-  assert.deepEqual([f.git(['show', 'layer/ai:a.md']), f.git(['show', 'layer/ai:b.md']), f.read('a.md')], ['one\n', 'two\n', 'project\n']);
+  const { status, stderr } = meanwhile(f, 'add -A -f', 'switch main', ['add', 'ai', 'b.md']);
+  assert.deepEqual([status, /has just changed to another branch/.test(stderr)], [1, true], stderr);
+  f.layer(['status']);
+  assert.deepEqual([f.read('a.md'), f.git(['status', '--porcelain']), rules(f)], ['staged\n', '', ['/a.md', '/b.md']]);
+  f.layer(['add', 'ai', 'b.md']);
+  assert.deepEqual(paths(state(f, 'ai').staged), ['a.md', 'b.md']);
+}));
+
+test('a file that the project left to the user stays when an update deletes the same one from the layer', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'same\n', 'b.md': 'one\n' });
+  f.git(['add', '-f', 'a.md']);
+  f.git(['commit', '-m', 'of the project']);
+  f.layer(['status']);
+  f.git(['rm', '--cached', 'a.md']);
+  f.git(['commit', '-m', 'not of the project']);
+  pull(f, { 'a.md': null, 'b.md': 'two\n' });
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.read('a.md'), f.read('b.md'), f.git(['status', '--porcelain'])], ['same\n', 'two\n', '?? a.md\n']);
+}));
+
+test('the files of an update that died in Git keep their rules while other commands run', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  pull(f, { 'a.md': 'two\n', 'secret/new.md': 'theirs\n' });
+  stopAt(f, 'checkout -q --detach', ['on', 'ai']);
+  // Git had written this one, and not yet the index.
+  f.write('secret/new.md', 'theirs\n');
+  f.layer(['status']);
+  f.layer(['create', 'other']);
+  f.layer(['on', 'other']);
+  assert.equal(f.git(['status', '--porcelain']), '');
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.read('a.md'), f.read('secret/new.md'), rules(f)], ['two\n', 'theirs\n', ['/a.md', '/secret/new.md']]);
+}));
+
+test('the edits from before a conflict are kept for each worktree', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  const other = join(dirname(f.root), 'other');
+  f.git(['worktree', 'add', '-q', '-b', 'other', other]);
+  f.layer(['on', 'ai'], { cwd: other });
+  f.write('a.md', 'edit of main\n');
+  writeFileSync(join(other, 'a.md'), 'edit of other\n');
+  pull(f, { 'a.md': 'theirs\n' });
+  const shown = [f.root, other].map(cwd => /(stash show -p) "(refs\/.+?)"/.exec(f.layer(['on', 'ai'], { cwd, ok: false }).stderr));
+  const edits = [f.root, other].map((cwd, i) => f.git([...(shown[i]?.[1] ?? '').split(' '), shown[i]?.[2] ?? ''], { cwd }));
+  assert.match(edits[0] ?? '', /\+edit of main/);
+  assert.match(edits[1] ?? '', /\+edit of other/);
 }));
 
 test('add and commit wait for a Git command that is writing in the project, except inside its hooks', () => inRepo(f => {
@@ -1411,6 +1491,8 @@ test('a path typed with other capitals gets the name that is on disk', { skip: !
   f.write('docs/CLAUDE.md', 'two\n');
   assert.match(typed('docs/claude.md'), /is docs\/CLAUDE\.md on disk/);
   assert.match(typed('Docs'), /'Docs' is docs on disk/);
+  renameSync(join(f.root, 'docs'), join(f.root, 'Docs'));
+  assert.match(typed('Docs/CLAUDE.md'), /'Docs\/CLAUDE\.md' is docs\/CLAUDE\.md in the layer/);
   // The layer has this name, and the user changed the capitals on disk.
   renameSync(join(f.root, 'docs/CLAUDE.md'), join(f.root, 'docs/Claude.md'));
   f.layer(['add', 'ai', 'docs/CLAUDE.md']);
