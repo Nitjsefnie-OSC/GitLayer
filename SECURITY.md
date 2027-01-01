@@ -2,7 +2,7 @@
 
 **Report a security problem in private:** open the [Security tab](https://github.com/rabrunos/GitLayer/security/advisories/new) and fill in the form. Please do not open an issue for it.
 
-Only the latest version of `main` receives fixes. One person maintains this project, so an answer can take some days.
+Fixes go to `main` and to the next release; older releases do not receive them. One person maintains this project, so an answer can take some days.
 
 What counts, for example:
 
