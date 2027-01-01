@@ -96,15 +96,15 @@ fn explain_conflict(name: &str, conflicts: &[Conflict]) -> String {
         lines.push(format!("    2. git layer add {name} {files}"));
         lines.push(format!("    3. git layer commit {name} -m \"message\""));
     }
+    if conflicts.iter().any(|item| item.missing && !item.taken) {
+        let missing = || conflicts.iter().filter(|item| item.missing && !item.taken).map(|item| &item.path);
+        lines.push(format!("  In conflict, and no longer on disk, because of a branch with the same path or of git clean -x: {}", list(missing())));
+        lines.push(format!("  To bring them back, with both versions marked: git layer restore {name} --merge {}", literal_list(missing())));
+        lines.push(format!("  A copy of your edits: git stash show -p \"{}\"", edits_of(name)));
+    }
     if !kept.is_empty() {
         let kept = literal_list(conflicts.iter().filter(|item| !item.taken && !item.deleted).map(|item| &item.path));
         lines.push(format!("  To give up your edits instead: git layer restore {name} --staged --worktree {kept}"));
-    }
-    if conflicts.iter().any(|item| item.missing && !item.taken) {
-        let missing = || conflicts.iter().filter(|item| item.missing && !item.taken).map(|item| &item.path);
-        lines.push(format!("  In conflict, and not on disk, because Git took them away with a branch that had the same path: {}", list(missing())));
-        lines.push(format!("  To bring them back, with both versions marked: git layer restore {name} --merge {}", literal_list(missing())));
-        lines.push(format!("  A copy of your edits: git stash show -p \"{}\"", edits_of(name)));
     }
     if !taken.is_empty() {
         lines.push(format!("  In conflict, but the file on disk is the one of the selected branch: {taken}"));
