@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { branch, elsewhere, fixture, gitExe, inRepo, meanwhile, paths, pull, rules, seed, state, stopAfter, stopAt, type Fixture } from './helpers.ts';
@@ -1317,7 +1317,7 @@ test('a file that Git does not show because of a layer of another worktree is na
   f.layer(['on', 'ai'], { cwd: other });
   writeFileSync(join(other, 'new.md'), 'of other\n');
   f.layer(['add', 'ai', 'new.md'], { cwd: other });
-  const named = /does not show these files of yours[^]*another worktree: new\.md\n.*git layer add -f \S+ new\.md/;
+  const named = /does not show these files of yours[^]*another worktree: new\.md\n.*git layer add -f \S+ <file>/;
   assert.doesNotMatch(f.layer(['status']), named);
   f.write('new.md', 'of main\n');
   for (const command of [['add', 'ai', '.'], ['status'], ['off', 'ai'], ['status']]) assert.match(f.layer(command), named, command.join(' '));
@@ -1325,6 +1325,22 @@ test('a file that Git does not show because of a layer of another worktree is na
   f.layer(['add', '-f', 'ai', 'new.md']);
   assert.doesNotMatch(f.layer(['status']), named);
   assert.deepEqual([paths(state(f, 'ai').staged), f.read('new.md')], [['new.md'], 'of main\n']);
+}));
+
+test('a file that the project ignores, and a folder, are not among the ones that a layer of another worktree hides', () => inRepo(f => {
+  f.write('.gitignore', '.env\nbuild/\n');
+  f.git(['add', '.']);
+  f.git(['commit', '-m', 'rules']);
+  const other = join(dirname(f.root), 'other');
+  f.git(['worktree', 'add', '-q', '-b', 'other', other]);
+  f.layer(['create', 'ai']);
+  f.layer(['on', 'ai'], { cwd: other });
+  for (const name of ['.env', 'build', 'tool']) writeFileSync(join(other, name), 'of other\n');
+  f.layer(['add', '-f', 'ai', '.env', 'build', 'tool'], { cwd: other });
+  f.write('.env', 'secret\n');
+  f.write('build/app.txt', 'built\n');
+  f.write('tool/app.txt', 'of main\n');
+  assert.doesNotMatch(f.layer(['status']), /does not show/);
 }));
 
 test('add names the new files that git add also takes, because of a rule of the project', () => inRepo(f => {
@@ -1338,6 +1354,41 @@ test('add names the new files that git add also takes, because of a rule of the 
   assert.match(f.layer(['add', 'ai', 'a.md', 'b.txt']), /git add \. also takes these to the project.*: a\.md$/m);
   f.write('c.txt', 'one\n');
   assert.doesNotMatch(f.layer(['add', 'ai', 'c.txt']), /also takes/);
+  f.layer(['commit', 'ai', '-m', 'one']);
+  const warned = /git add \. also takes these to the project.*: a\.md$/m;
+  assert.match(f.layer(['status']), warned);
+  f.layer(['off', 'ai']);
+  assert.match(f.layer(['on', 'ai']), warned);
+  f.write('.gitignore', '*.md\n!other.md\n!sub/a.txt\n');
+  assert.doesNotMatch(f.layer(['status']), /also takes/);
+}));
+
+test('add does not say that it staged a file when a commit that is open would take it out', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  f.write('a.md', 'two\n');
+  f.write('new.md', 'new\n');
+  const answer = join(dirname(f.root), 'answer');
+  // Another terminal, while the commit waits.
+  hook(f, `env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "${f.root}" layer add ai new.md >"${answer}" 2>&1 && echo staged >>"${answer}"\nexit 0`);
+  f.layer(['commit', 'ai', '-am', 'two']);
+  hook(f, 'exit 0');
+  assert.match(readFileSync(answer, 'utf8'), /Another Git command is working in layer ai[^]*Nothing was changed/);
+  assert.deepEqual([state(f, 'ai').staged, f.git(['status', '--porcelain'])], [[], '?? new.md\n']);
+  f.layer(['add', 'ai', 'new.md']);
+  assert.deepEqual(paths(state(f, 'ai').staged), ['new.md']);
+  assert.ok(!existsSync(join(f.root, '.git/worktrees/ai/index.lock')));
+}));
+
+test('undoing a staged deletion does not give to the layer the new file that is in its place', () => inRepo(f => {
+  branch(f, 'theirs', { 'a.md': 'project\n' });
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  rmSync(join(f.root, 'a.md'));
+  f.layer(['add', 'ai', 'a.md']);
+  f.write('a.md', 'new\n');
+  f.layer(['restore', 'ai', '--staged', 'a.md']);
+  assert.equal(f.git(['status', '--porcelain']), '?? a.md\n');
+  assert.notEqual(f.git(['switch', 'theirs'], { ok: false }).status, 0);
+  assert.deepEqual([f.read('a.md'), state(f, 'ai').hidden, state(f, 'ai').staged], ['new\n', [{ path: 'a.md', by: 'untracked file' }], []]);
 }));
 
 const lfs = spawnSync(gitExe, ['lfs', 'version']).status === 0;
