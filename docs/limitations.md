@@ -11,13 +11,14 @@ To regular Git, the files of a layer are ignored files, and **Git overwrites or 
 - **Another Git command brings the same path:** `merge` (also when you abort it), `pull`, `rebase`, `cherry-pick`, `revert`, `am`, `stash pop`, `reset --hard`, `checkout <commit> -- <file>` or `restore --source`. It is the same case as the branch switch, mostly without a message.
 - **You run `git clean -x` or `-X`.** Commit first; `git layer restore <name> .` brings back what was committed. `git clean` without them does not touch layers, except files that a `!` rule in a `.gitignore` shows to Git: with `.claude/*` and `!.claude/settings.json`, that file is not protected.
 - **You delete a worktree where a layer is on**, with `git worktree remove` or a program that does it. Run `git layer off` first. The same goes for `git submodule deinit` with a layer inside the submodule.
-- **You run `git sparse-checkout set` and leave out the folder of the layer.**
+- **The folder of a layer file is out of the project's `git sparse-checkout`.** `set`, `add`, `reapply` and `clean` of that command delete the file.
 - **An `on` or `off` was interrupted and you switch branches before finishing it.** `git layer status` shows it. Run the same command again first.
 - **A filter of the project keeps part of a file out of Git**, as nbstripout does with the output of a notebook. That part is not an edit to Git, so `git layer off` and an update of that file take it away, as a branch switch does.
 
 It can also happen to files that are not the layer's:
 
 - **In another worktree of the same repository.** The ignore rules are shared by all of them. A file of yours with a path that a layer has here is ignored there too, and Git does not warn before replacing it or deleting that worktree.
+- **What a `.gitignore` of the layer ignores.** While the layer is on, its rules count for the whole project: a new file of yours that matches one is not in `git status`, and Git replaces it without asking.
 - **What you put in a folder that has the place of a layer file**, when the name of that file has a dot, such as `conf.d`: Git ignores the folder too.
 - **An ignored file inside a folder of the layer**, such as `conf/mine.local`, when you switch to a branch where `conf` is a file. Git does it with any folder where everything is ignored.
 
@@ -27,6 +28,8 @@ It can also happen to files that are not the layer's:
 - A new file is in no layer until you add it, even inside a folder that belongs to one. `git add .` puts it in the main branch.
 - `git add -f`, and `!` rules in `.gitignore`, can put a layer's file in the main branch. `git layer status` says so and shows how to undo it.
 - After regular Git commands other than a branch switch, the layers adjust on the next `git layer` command.
+- `git mv` of a folder takes the layer's files that are inside. To the layer they were deleted: move them back, or add them in the new place with `git layer add`.
+- `git layer add` and `commit` wait for a Git command that is writing in the project, and refuse after two seconds. An open `git commit -a` counts as one.
 - With a layer on, each switch to another commit also runs GitLayer, which makes it slower.
 - The hook needs a Git that reads hooks from its configuration. It was checked with 2.56. An older Git ignores it, and hidden files come back with `git layer on`.
 - `git worktree list` shows the layers that are on.

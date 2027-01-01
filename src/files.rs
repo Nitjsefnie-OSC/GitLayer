@@ -198,6 +198,17 @@ pub fn written(path: &str) -> Result<Option<SystemTime>> {
     Ok(look(path)?.filter(Metadata::is_file).and_then(|found| found.modified().ok()))
 }
 
+pub fn set_written(path: &str, time: SystemTime) -> Result<()> {
+    done(path, File::options().write(true).open(disk(path)).and_then(|file| file.set_modified(time)))
+}
+
+/// The name on disk of a path inside this folder, when only its capitals are different from the ones given.
+pub fn other_capitals(folder: &str, path: &str) -> Option<String> {
+    let real = |path: &str| fs::canonicalize(disk(path)).ok().map(|found| slashes(&found.to_string_lossy()));
+    let name = inside(&real(folder)?, &real(&join(folder, path))?)?;
+    (name != path && fold(&name) == fold(path)).then_some(name)
+}
+
 pub fn read(path: &str) -> Result<Option<Vec<u8>>> {
     found(path, fs::read(disk(path)))
 }

@@ -7,7 +7,7 @@ mod json;
 
 use std::io::{self, BufRead, IsTerminal, Write};
 
-use engine::{Conflict, FileChange, GitLayer, LayerStatus, SwitchReport, list, literal_list};
+use engine::{Conflict, FileChange, GitLayer, LayerStatus, SwitchReport, edits_of, list, literal_list};
 use json::Json;
 
 /// A message for the user: what happened and how to continue.
@@ -103,7 +103,8 @@ fn explain_conflict(name: &str, conflicts: &[Conflict]) -> String {
     if !taken.is_empty() {
         lines.push(format!("  In conflict, but the file on disk is the one of the selected branch: {taken}"));
         let taken = literal_list(conflicts.iter().filter(|item| item.taken).map(|item| &item.path));
-        lines.push(format!("  A copy of your edits is in git stash. To keep only the layer's version: git layer restore {name} --staged {taken}"));
+        lines.push(format!("  A copy of your edits: git stash show -p \"{}\"", edits_of(name)));
+        lines.push(format!("  To keep only the layer's version: git layer restore {name} --staged {taken}"));
     }
     lines.join("\n")
 }
@@ -111,10 +112,12 @@ fn explain_conflict(name: &str, conflicts: &[Conflict]) -> String {
 /// Edits that an update put aside and could not put back.
 fn explain_waiting(name: &str, entry: &str) -> String {
     [
-        format!("{name}: some of your edits are not in the files. They are only in {entry}, because the same files have other changes or a file of yours is in their place."),
-        format!("  To put them back: commit those changes to the layer, or move your file to another place, then git layer on {name}"),
+        format!("{name}: edits of yours from before an update are waiting in {entry}. The same files have other changes, or something else is in their place."),
+        format!(
+            "  To put them back: commit those changes to the layer, move your file to another place, or switch to a branch without it. Then git layer on {name}"
+        ),
         format!("  To see them: git stash show -p \"{entry}\""),
-        format!("  If you no longer want them: git stash drop \"{entry}\""),
+        format!("  If the files already have them, or you no longer want them: git stash drop \"{entry}\""),
     ]
     .join("\n")
 }
@@ -287,14 +290,14 @@ fn turn_on(core: &mut GitLayer, name: Option<&str>) -> Result<i32> {
     }
     if !done.conflicts.is_empty() {
         let files = list(done.conflicts.iter().map(|item| &item.path));
-        let copy = done.saved.map(|entry| format!("\n  A copy of your edits is in {entry} (git stash show -p \"{entry}\").")).unwrap_or_default();
+        let copy = if done.saved { format!("\n  A copy of your edits: git stash show -p \"{}\"", edits_of(name)) } else { String::new() };
         warn(&format!("{name}: updated, with {} in conflict: {files}\n{}{copy}", done.conflicts.len(), explain_conflict(name, &done.conflicts)));
         return Ok(1);
     }
     let hidden = if done.hidden > 0 { format!("; {} files hidden because their path is taken (git layer status)", done.hidden) } else { String::new() };
     say(&format!("{name}: active{hidden}"));
-    if let Some(entry) = done.saved {
-        say(&format!("  What you had staged, where it was different from the file, is in {entry}: git show \"{entry}^2:<path>\""));
+    if done.saved {
+        say(&format!("  What you had staged, where it was different from the file: git show \"{}^2:<path>\"", edits_of(name)));
     }
     Ok(i32::from(done.waiting.is_some()))
 }
@@ -369,7 +372,7 @@ fn run() -> Result<i32> {
             say(&format!("{shown}: {} updated, {} new files staged", result.updated, result.added));
             if !result.empty.is_empty() && !force {
                 let folders = list(&result.empty);
-                say(&format!("  Nothing to add in {folders}\n  For files that the project ignores: git layer add -f {shown} {folders}"));
+                say(&format!("  Nothing to add in {folders}\n  For a file that the project ignores: git layer add -f {shown} <file>"));
             }
             if !result.skipped.is_empty() {
                 warn(&result.skipped);

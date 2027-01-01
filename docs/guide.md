@@ -58,7 +58,7 @@ git layer on ai
 
 ## Conflicts
 
-**You were editing when the update came.** `git layer on ai` joins both. If they changed the same place, the file gets Git's usual `<<<<<<<` marks and the command shows the steps to finish: edit the file, `git layer add`, `git layer commit`. A copy of your edits stays in `git stash`.
+**You were editing when the update came.** `git layer on ai` joins both. If they changed the same place, the file gets Git's usual `<<<<<<<` marks and the command shows the steps to finish: edit the file, `git layer add`, `git layer commit`. A copy of your edits stays in Git, and the message says how to see it.
 
 **Git refuses the fetch** with "refusing to fetch into branch". It knows you have pending changes in the layer. Commit them first.
 
