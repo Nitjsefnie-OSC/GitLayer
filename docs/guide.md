@@ -14,7 +14,7 @@ git layer add ai .               # the layer
 git layer commit ai -m 'Rules'   # only layer/ai
 ```
 
-`git add .` does not take the files of a layer that is on, unless a `!` rule in a `.gitignore` shows them to Git; `git layer add` tells you when that happens. **A new file belongs to nobody until you add it**, and goes to whoever adds it first: with new files on both sides, name the paths, as in `git layer add ai .claude`. `git status` shows the project, and `git layer status` shows the layers.
+`git add .` does not take the files of a layer that is on, unless a `!` rule in a `.gitignore` shows them to Git; `git layer on`, `add` and `status` tell you when that happens. **A new file belongs to nobody until you add it**, and goes to whoever adds it first: with new files on both sides, name the paths, as in `git layer add ai .claude`. `git status` shows the project, and `git layer status` shows the layers.
 
 ## Move files from the main branch to a layer
 

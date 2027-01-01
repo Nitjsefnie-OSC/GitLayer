@@ -288,6 +288,30 @@ pub fn take_place(from: &str, to: &str) -> Result<()> {
     done(to, fs::rename(disk(from), disk(to)))
 }
 
+/// A lock as Git does it: the file exists while somebody is working.
+pub struct Held(String);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = remove(&self.0);
+    }
+}
+
+/// Creates the file, until the answer is dropped. There is no answer when somebody else has it for two seconds.
+pub fn hold(path: &str) -> Result<Option<Held>> {
+    for _ in 0..40 {
+        match File::options().write(true).create_new(true).open(disk(path)) {
+            Ok(_) => return Ok(Some(Held(path.to_owned()))),
+            // On Windows, a file that is being deleted gives the other error.
+            Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists | ErrorKind::PermissionDenied) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(error) => return Err(Error::at(path, &error)),
+        }
+    }
+    Ok(None)
+}
+
 /// Waits for the file to be free and holds it until the answer is dropped. Some network folders have no locks: then
 /// there is nothing to hold.
 pub fn lock(path: &str) -> Result<Option<File>> {

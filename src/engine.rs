@@ -50,7 +50,7 @@ pub struct AddResult {
     /// Requested folders where the layer has nothing and there was nothing to add.
     pub empty: Vec<String>,
     /// New files that Git still shows to the project, because of a `!` rule.
-    pub exposed: Vec<String>,
+    pub overruled: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -1601,7 +1601,7 @@ impl GitLayer {
         fail(format!("Another Git command is using layer {name}. When it ends, run git layer on {name} again."))
     }
 
-    /// Files of the user in this folder that Git does not show, because a layer has the same paths in another worktree: the
+    /// Files of the user in this folder that Git does not show only because a layer has the same paths in another worktree: the
     /// rules are shared by all of them.
     pub fn unseen(&self) -> Result<Vec<String>> {
         let (here, there): (Vec<&ActiveLayer>, Vec<&ActiveLayer>) = self.layers.iter().partition(|layer| layer.here);
@@ -1611,7 +1611,45 @@ impl GitLayer {
         let own = PathSet::new(here.iter().flat_map(|layer| layer.files.visible.iter().chain(&layer.files.hidden)));
         let paths: BTreeSet<&String> = there.iter().flat_map(|layer| &layer.files.visible).collect();
         let free: Vec<String> = paths.into_iter().filter(|file| !own.conflicts(file) && !self.main.conflicts(file)).cloned().collect();
-        self.present(&free)
+        let mut free = self.present(&free)?;
+        free.retain(|file| look(&self.on_disk(file)).is_ok_and(|found| found.is_some_and(|found| !found.is_dir())));
+        if free.is_empty() {
+            return Ok(free);
+        }
+        // A `.gitignore` of the project can ignore the file too, and then the user does not expect to see it.
+        let answer = self.repo.git(["check-ignore", "-v", "-z", "--stdin"]).input(joined(&free)).attempt_with_patterns()?.list();
+        let ours = |[from, _, pattern, file]: &&[String; 4]| from.ends_with("info/exclude") && fold(pattern) == fold(&rule(file));
+        // <file of the rule> <line> <rule> <path>, each with its own end.
+        Ok(answer.as_chunks::<4>().0.iter().filter(ours).map(|[.., file]| file.clone()).collect())
+    }
+
+    /// Files of this layer that Git shows to the project anyway.
+    pub fn overruled_in(&self, name: &str) -> Result<Vec<String>> {
+        self.active(name).map_or(Ok(Vec::new()), |at| self.overruled(&self.layers[at].files.visible))
+    }
+
+    /// The ones of these files of a layer that Git shows to the project: a `!` rule of a `.gitignore` is stronger than the rules
+    /// of GitLayer.
+    fn overruled(&self, files: &[String]) -> Result<Vec<String>> {
+        // Most projects have no such rule, or only for other names, and do not need the question to Git.
+        let mut asked = BTreeSet::new();
+        for folder in files::all_folders(files).into_iter().map(|folder| format!("{folder}/")).chain([String::new()]) {
+            let Ok(Some(text)) = files::read_text(&self.on_disk(&format!("{folder}.gitignore"))) else { continue };
+            for shown in text.trim_start_matches('\u{feff}').lines().filter_map(|line| line.strip_prefix('!')) {
+                let name = fold(shown.trim_end().trim_end_matches('/').rsplit('/').next().unwrap_or_default()).into_owned();
+                let many = name.contains(['*', '?', '[', '\\']);
+                let inside = files.iter().filter(|file| file.starts_with(&folder));
+                asked.extend(inside.filter(|file| many || fold(file).split('/').any(|part| part == name)).cloned());
+            }
+        }
+        let asked = self.present(&asked.into_iter().collect::<Vec<_>>())?;
+        if asked.is_empty() {
+            return Ok(asked);
+        }
+        // This command takes the paths as they are, and refuses to be told so. 1: none of them is ignored.
+        let answer = self.repo.git(["check-ignore", "-z", "--stdin"]).input(joined(&asked)).attempt_with_patterns()?;
+        let ignored: HashSet<String> = answer.list().into_iter().collect();
+        Ok(if answer.code > 1 { Vec::new() } else { asked.into_iter().filter(|file| !ignored.contains(file)).collect() })
     }
 
     /// Paths of the other layers in this folder.
@@ -1820,15 +1858,27 @@ impl GitLayer {
         self.layers[at].index = Some(copy.clone());
         let result = work(self);
         self.layers[at].index = None;
-        if keep && result.is_ok() && files::read(&copy)?.is_some_and(|after| after != before) {
-            if files::read(&index)?.is_none_or(|now| now != before) {
-                files::remove(&copy)?;
-                return Ok(None);
-            }
-            files::take_place(&copy, &index)?;
-        }
+        let changed = keep && result.is_ok() && files::read(&copy)?.is_some_and(|after| after != before);
+        let arrived = if changed { self.replace_index(at, &copy, &before) } else { Ok(true) };
         files::remove(&copy)?;
-        result.map(Some)
+        if arrived? { result.map(Some) } else { Ok(None) }
+    }
+
+    /// Puts the copy in the place of the index, if it still is what it was `before`. A commit with `-a` or with paths has the
+    /// index locked from the start to the end, and then replaces it with its own.
+    fn replace_index(&self, at: usize, copy: &str, before: &[u8]) -> Result<bool> {
+        let (index, lock) = (self.state_file(at, "index"), self.state_file(at, "index.lock"));
+        let Some(_held) = files::hold(&lock)? else {
+            return fail(format!(
+                "Another Git command is working in layer {}, such as a commit that waits for its message. Nothing was changed; when it ends, run this again.\nIf there is none, one that was interrupted left this file, and you can delete it: {lock}",
+                self.layers[at].name
+            ));
+        };
+        if files::read(&index)?.is_none_or(|now| now != before) {
+            return Ok(false);
+        }
+        files::take_place(copy, &index)?;
+        Ok(true)
     }
 
     /// After a switch made by regular Git: hides what the new branch has, brings back what it does not, and reports.
@@ -2660,7 +2710,7 @@ impl GitLayer {
             }
         }
         if selected.is_empty() {
-            return Ok(AddResult { updated: 0, added: 0, skipped, empty, exposed: Vec::new() });
+            return Ok(AddResult { updated: 0, added: 0, skipped, empty, overruled: Vec::new() });
         }
         for folder in self.links(&selected)? {
             let link = PathSet::new([&folder]);
@@ -2699,16 +2749,7 @@ impl GitLayer {
             self.reserve(at, true)?;
         }
         self.warn_of_replaced(at, before)?;
-        let mut exposed = Vec::new();
-        if !free.is_empty() {
-            // This command takes the paths as they are, and refuses to be told so. 1: none of them is ignored.
-            let answer = self.repo.git(["check-ignore", "-z", "--stdin"]).input(joined(&free)).attempt_with_patterns()?;
-            if answer.code <= 1 {
-                let ignored: HashSet<String> = answer.list().into_iter().collect();
-                exposed.extend(free.iter().filter(|file| !ignored.contains(*file)).cloned());
-            }
-        }
-        Ok(AddResult { updated: own.len(), added: free.len(), skipped, empty, exposed })
+        Ok(AddResult { updated: own.len(), added: free.len(), skipped, empty, overruled: self.overruled(&free)? })
     }
 
     /// Takes these files from disk to the index. `shown` were hidden, and a folder is in the place of the `replaced` ones.
@@ -2990,7 +3031,7 @@ impl GitLayer {
             let files = read_files(&core.repo, &core.layers[at])?;
             let before = &core.layers[at].files;
             let hidden: HashSet<&String> = before.hidden.iter().collect();
-            let own: HashSet<&String> = before.owned().collect();
+            let own: HashSet<&String> = before.visible.iter().collect();
             let lost: Vec<String> = files.removed.iter().filter(|file| hidden.contains(file)).cloned().collect();
             if !lost.is_empty() {
                 // The path would be the layer's again, with a file of the user in it.

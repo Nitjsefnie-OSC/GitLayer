@@ -158,9 +158,15 @@ fn print_unseen(core: &GitLayer, layer: &str) -> Result<()> {
     let files = core.unseen()?;
     if !files.is_empty() {
         say(&format!("Git does not show these files of yours, because a layer has the same paths in another worktree: {}", engine::preview(&files)));
-        say(&format!("  To put them in a layer: git layer add -f {layer} {}", list(&files)));
+        say(&format!("  To put one of them in a layer: git layer add -f {layer} <file>"));
     }
     Ok(())
+}
+
+fn print_overruled(files: &[String]) {
+    if !files.is_empty() {
+        say(&format!("  git add . also takes these to the project, because of a ! rule in a .gitignore: {}", engine::preview(files)));
+    }
 }
 
 /// Printed by Git after a switch, so it only speaks when a layer changed.
@@ -182,7 +188,7 @@ fn print_switch(reports: &[SwitchReport]) {
     }
 }
 
-fn print_status(layers: &[LayerStatus], details: bool) {
+fn print_status(core: &GitLayer, layers: &[LayerStatus], details: bool) -> Result<()> {
     if layers.is_empty() {
         say("No layers.");
     }
@@ -208,6 +214,7 @@ fn print_status(layers: &[LayerStatus], details: bool) {
         for line in explain_hidden(layer) {
             say(&line);
         }
+        print_overruled(&core.overruled_in(name)?);
         if !layer.conflicts.is_empty() {
             say(&explain_conflict(name, &layer.conflicts));
         }
@@ -215,6 +222,7 @@ fn print_status(layers: &[LayerStatus], details: bool) {
             say(&explain_missing(layer));
         }
     }
+    Ok(())
 }
 
 /// The answer of `status --json`. Other programs read it: names and meanings stay.
@@ -305,6 +313,7 @@ fn turn_on(core: &mut GitLayer, name: Option<&str>) -> Result<i32> {
     }
     let hidden = if done.hidden > 0 { format!("; {} files hidden because their path is taken (git layer status)", done.hidden) } else { String::new() };
     say(&format!("{name}: active{hidden}"));
+    print_overruled(&core.overruled_in(name)?);
     if done.saved {
         say(&format!("  What you had staged, where it was different from the file: git show \"{}^2:<path>\"", edits_of(name)));
     }
@@ -347,7 +356,7 @@ fn run() -> Result<i32> {
             if has(&rest, "--json") {
                 say(&status_json(&layers))
             } else {
-                print_status(&layers, command == "status");
+                print_status(&core, &layers, command == "status")?;
                 if command == "status" {
                     print_unseen(&core, "<layer>")?;
                 }
@@ -388,9 +397,7 @@ fn run() -> Result<i32> {
                 let folders = list(&result.empty);
                 say(&format!("  Nothing to add in {folders}\n  For a file that the project ignores: git layer add -f {shown} <file>"));
             }
-            if !result.exposed.is_empty() {
-                say(&format!("  git add . also takes these to the project, because of a ! rule in a .gitignore: {}", engine::preview(&result.exposed)));
-            }
+            print_overruled(&result.overruled);
             if !result.skipped.is_empty() {
                 warn(&result.skipped);
             }
