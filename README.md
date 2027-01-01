@@ -23,6 +23,20 @@ git layer on ai                      # and comes back
 
 > **Experimental.** It works in daily use, but it is young and was only tested on Windows. Read the [known limitations](docs/limitations.md) before using it in an important project, and commit to your layers often.
 
+## See it on this page
+
+This repository uses GitLayer on itself. The main branch has only the product: the tests, the benchmarks and the instructions for AI agents are in layers.
+
+You can look at them right here, before installing GitLayer:
+
+1. Install the [browser script](integrations/browser-script/README.md#install). It only changes what you see.
+2. Reload this page and click **Layers**, above the list of files.
+3. Check `ai` and `tests`. Their files appear in the list, marked with the layers icon. Uncheck them, and they are gone.
+
+![The Layers menu on this page, with ai and tests checked, and their files in the list of the main branch](docs/images/layers-on-github.png)
+
+With GitLayer installed, `git layer on tests` does the same in the folder of your clone. And without any of this, they are ordinary branches: [`layer/ai`](https://github.com/rabrunos/GitLayer/tree/layer/ai), [`layer/tests`](https://github.com/rabrunos/GitLayer/tree/layer/tests) and [`layer/benchmarks`](https://github.com/rabrunos/GitLayer/tree/layer/benchmarks).
+
 ## Install
 
 You need [Git](https://git-scm.com) 2.36 or newer. With 2.54 or newer, the files of a layer also come back by themselves after a branch switch. GitLayer is one small program, with nothing else to install.
@@ -55,10 +69,6 @@ The [guide](docs/guide.md) covers moving files out of the main branch, sharing l
 
 - **On GitHub**, on computers and phones: a [browser script](integrations/browser-script/README.md) shows the files of your layers together with the branch. It only shows, and never changes anything.
 - **In VS Code**: an [extension](integrations/vscode-extension/README.md) marks the files of each layer and turns layers on and off with a click.
-
-## This repository uses layers
-
-The main branch has only the product. Tests are in `layer/tests`, benchmarks in `layer/benchmarks`, and the instructions for AI agents in `layer/ai`. [Contributing](CONTRIBUTING.md) shows how to turn them on.
 
 ## Learn more
 

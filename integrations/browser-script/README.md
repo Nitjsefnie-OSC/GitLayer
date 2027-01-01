@@ -7,7 +7,10 @@ It asks for no login or token. It uses the session already open in your browser,
 ## Install
 
 1. Install [Violentmonkey](https://violentmonkey.github.io/) or [Tampermonkey](https://www.tampermonkey.net/). On a phone, use a browser that accepts extensions, such as Firefox for Android.
-2. **[Click here to install the script](https://raw.githubusercontent.com/rabrunos/GitLayer/main/integrations/browser-script/gitlayer.user.js)** and confirm in the window that opens.
+2. In Chrome and Edge, allow it to run scripts: right-click its icon, choose **Manage extension** and switch on **Allow User Scripts**. If that switch is not there, switch on **Developer mode** in the list of extensions.
+3. **[Click here to install the script](https://raw.githubusercontent.com/rabrunos/GitLayer/main/integrations/browser-script/gitlayer.user.js)** and confirm in the window that opens.
+
+To try it, open [this repository](https://github.com/rabrunos/GitLayer), which has layers of its own, and click **Layers**.
 
 The manager updates the script by itself from the same address. To update right away, use **Check for updates** in the settings of the script.
 
