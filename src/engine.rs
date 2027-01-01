@@ -2700,8 +2700,8 @@ impl GitLayer {
         self.warn_of_replaced(at, before)?;
         let mut exposed = Vec::new();
         if !free.is_empty() {
-            let answer = self.repo.git(["check-ignore", "-z", "--stdin"]).input(joined(&free)).attempt()?;
-            // 1: none of them is ignored.
+            // This command takes the paths as they are, and refuses to be told so. 1: none of them is ignored.
+            let answer = self.repo.git(["check-ignore", "-z", "--stdin"]).input(joined(&free)).attempt_with_patterns()?;
             if answer.code <= 1 {
                 let ignored: HashSet<String> = answer.list().into_iter().collect();
                 exposed.extend(free.iter().filter(|file| !ignored.contains(*file)).cloned());
