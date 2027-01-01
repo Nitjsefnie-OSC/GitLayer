@@ -2,6 +2,12 @@
 
 GitLayer is experimental. This page lists what is known, most important first.
 
+## Publishing can include layer files
+
+npm reads `.gitignore` and `.npmignore`, not `.git/info/exclude`, where GitLayer writes its rules. So in a package without a `files` list in `package.json`, `npm publish` and `npm pack` include the files of a layer that is on, although `git status` is clean. What is published cannot be taken back. Other tools that pack a folder, such as Docker, may do the same; they were not tested.
+
+Before you publish, run `git layer off`, or use `files` in `package.json`, and check `npm pack --dry-run` first.
+
 ## Where an edit can be lost
 
 To regular Git, the files of a layer are ignored files, and **Git overwrites or deletes ignored files without asking**. It has no way to mark one as "ask first". What is committed to the layer is safe. What is staged with `git layer add` is safe too, and when a command replaces it with something that Git wrote, the message says how to see it. What is only on disk can be lost when:
