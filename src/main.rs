@@ -81,15 +81,23 @@ fn describe(layer: &LayerStatus) -> String {
     format!("active; {}", notes.join(", "))
 }
 
-/// How to finish an update that changed the same place as the user's edits.
-fn explain_conflict(name: &str, conflicts: &[Conflict]) -> String {
+/// How to finish an update that changed the same place as the user's edits. `unmarked`: only the update's version is on disk.
+fn explain_conflict(name: &str, conflicts: &[Conflict], unmarked: &[String]) -> String {
     let some = |wanted: &dyn Fn(&&Conflict) -> bool| list(conflicts.iter().filter(wanted).map(|item| &item.path));
     let (files, taken) = (some(&|item| !item.taken && !item.missing), some(&|item| item.taken));
     let (deleted, kept) = (some(&|item| !item.taken && !item.missing && item.deleted), some(&|item| !item.taken && !item.deleted));
     let mut lines = Vec::new();
     if !files.is_empty() {
         lines.push("  The layer was updated, and the update changed the same place as your edits. To finish:".to_owned());
-        lines.push("    1. open each file in conflict and keep what you want (in text files Git marked both versions with <<<<<<< and >>>>>>>)".to_owned());
+        let all = conflicts.iter().filter(|item| !item.taken && !item.missing).all(|item| unmarked.contains(&item.path));
+        if !all {
+            lines.push("    1. open each file in conflict and keep what you want (in text files Git marked both versions with <<<<<<< and >>>>>>>)".to_owned());
+        }
+        if !unmarked.is_empty() {
+            let (start, which) = (if all { "    1. " } else { "       " }, list(unmarked));
+            lines.push(format!("{start}Git could not mark both versions in {which}: on disk there is only the update's"));
+            lines.push(format!("       to use yours: git layer restore {name} --theirs {}", literal_list(unmarked)));
+        }
         if !deleted.is_empty() {
             lines.push(format!("       the update deleted {deleted}: delete the file too, or leave it to keep your version"));
         }
@@ -238,7 +246,7 @@ fn print_status(core: &GitLayer, layers: &[LayerStatus], details: bool) -> Resul
         }
         print_overruled(&core.overruled_in(name)?);
         if !layer.conflicts.is_empty() {
-            say(&explain_conflict(name, &layer.conflicts));
+            say(&explain_conflict(name, &layer.conflicts, &core.unmarked(name, &layer.conflicts)?));
         }
         if layer.modified.iter().any(|file| file.status == 'D') {
             say(&explain_missing(layer));
@@ -329,8 +337,17 @@ fn turn_on(core: &mut GitLayer, name: Option<&str>) -> Result<i32> {
     }
     if !done.conflicts.is_empty() {
         let files = list(done.conflicts.iter().map(|item| &item.path));
-        let copy = if done.saved { format!("\n  A copy of your edits: git stash show -p \"{}\"", edits_of(name)) } else { String::new() };
-        warn(&format!("{name}: updated, with {} in conflict: {files}\n{}{copy}", done.conflicts.len(), explain_conflict(name, &done.conflicts)));
+        let unmarked = core.unmarked(name, &done.conflicts)?;
+        let mut copy = if done.saved { format!("\n  A copy of your edits: git stash show -p \"{}\"", edits_of(name)) } else { String::new() };
+        if done.saved && !unmarked.is_empty() {
+            // That command does not show what is in a binary file.
+            let files = literal_list(&unmarked);
+            copy.push_str(&format!(
+                "\n  To get your version later, also after git layer add: git layer restore {name} \"--source={}\" {files}",
+                edits_of(name)
+            ));
+        }
+        warn(&format!("{name}: updated, with {} in conflict: {files}\n{}{copy}", done.conflicts.len(), explain_conflict(name, &done.conflicts, &unmarked)));
         return Ok(1);
     }
     let hidden = if done.hidden > 0 { format!("; {} files hidden because their path is taken (git layer status)", done.hidden) } else { String::new() };

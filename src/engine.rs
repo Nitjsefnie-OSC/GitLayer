@@ -85,6 +85,8 @@ pub struct Conflict {
     pub taken: bool,
     /// Not on disk: a branch had the path and Git took the file away when leaving it, or the user deleted it.
     pub missing: bool,
+    /// The content that the update has, when the user has one too.
+    update: Option<String>,
 }
 
 pub struct HiddenFile {
@@ -782,16 +784,21 @@ fn read_files(repo: &Repo, layer: &ActiveLayer) -> Result<Files> {
     if absent.is_empty() {
         return Ok(found);
     }
-    // One line per version, all of a file together: <mode> <object> <stage>\t<path>. Stage 2 is the updated layer's.
+    // One line per version, all of a file together: <mode> <object> <stage>\t<path>. Stage 2 is the updated layer's, and 3 the
+    // user's.
+    let mut update = None;
     for entry in repo.git(["ls-files", "-u", "-z"]).layer(layer).run()?.list() {
         let Some((version, file)) = entry.split_once('\t') else { continue };
         if found.conflicts.last().is_none_or(|last| last.path != file) {
-            found.conflicts.push(Conflict { path: file.to_owned(), deleted: true, taken: false, missing: false });
+            found.conflicts.push(Conflict { path: file.to_owned(), deleted: true, taken: false, missing: false, update: None });
+            update = None;
         }
-        if version.ends_with(" 2")
-            && let Some(last) = found.conflicts.last_mut()
-        {
+        let Some(last) = found.conflicts.last_mut() else { continue };
+        if version.ends_with(" 2") {
             last.deleted = false;
+            update = version.split(' ').nth(1).map(str::to_owned);
+        } else if version.ends_with(" 3") {
+            last.update = update.take();
         }
     }
     let unmerged: HashSet<&str> = found.conflicts.iter().map(|item| item.path.as_str()).collect();
@@ -1791,6 +1798,21 @@ impl GitLayer {
         let ours = |[from, _, pattern, file]: &&[String; 4]| from.ends_with("info/exclude") && fold(pattern) == fold(&rule(file));
         // <file of the rule> <line> <rule> <path>, each with its own end.
         Ok(answer.as_chunks::<4>().0.iter().filter(ours).map(|[.., file]| file.clone()).collect())
+    }
+
+    /// Of these files in conflict, the ones that only have the update's version on disk. Git cannot mark both in an image, nor in
+    /// a text in UTF-16.
+    pub fn unmarked(&self, name: &str, conflicts: &[Conflict]) -> Result<Vec<String>> {
+        let there: Vec<&Conflict> = conflicts.iter().filter(|item| item.update.is_some() && !item.taken && !item.missing).collect();
+        let Some(at) = self.active(name).filter(|_| !there.is_empty()) else { return Ok(Vec::new()) };
+        // One name per line. When Git does not answer for all of them, nobody knows which ones they are.
+        let names: String = there.iter().flat_map(|item| [item.path.as_str(), "\n"]).collect();
+        let contents = self.repo.git(["hash-object", "--stdin-paths"]).layer(&self.layers[at]).input(names).attempt()?;
+        let contents: Vec<Option<String>> = contents.text().lines().map(|line| Some(line.to_owned())).collect();
+        if contents.len() != there.len() {
+            return Ok(Vec::new());
+        }
+        Ok(there.into_iter().zip(contents).filter(|(item, content)| item.update == *content).map(|(item, _)| item.path.clone()).collect())
     }
 
     /// Files of this layer that Git shows to the project anyway.
