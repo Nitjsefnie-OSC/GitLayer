@@ -1945,3 +1945,21 @@ test('a command says that the Git of an interrupted one is still working', { ski
   assert.equal(state(f, 'ai').interrupted, false);
   f.cleanup();
 });
+
+test('create refuses a name that on cannot use', () => inRepo(f => {
+  for (const name of ['@', 'a/@']) assert.match(f.layer(['create', name], { ok: false }).stderr, /cannot be named/);
+  assert.equal(f.git(['branch', '--list', 'layer/*']), '');
+  f.layer(['create', 'a@']);
+  f.layer(['on', 'a@']);
+}));
+
+test('off names the lock file that a Git that died left behind', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  const lock = '.git/worktrees/ai/index.lock';
+  f.write(lock, '');
+  const answer = f.layer(['off', 'ai'], { ok: false }).stderr;
+  assert.ok(answer.includes(lock) && answer.includes('you can delete it'), answer);
+  assert.equal(f.read('a.md'), 'one\n');
+  unlinkSync(join(f.root, lock));
+  f.layer(['off', 'ai']);
+}));
