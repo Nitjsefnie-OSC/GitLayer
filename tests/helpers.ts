@@ -223,8 +223,10 @@ export function stopAfter(f: Fixture, place: string, args: string[]): void {
 }
 /** Runs a command while another terminal uses regular Git: it does so right before this command of Git. */
 export function meanwhile(f: Fixture, place: string, other: string, args: string[]): FixtureCommandResult {
+  // Git may be working for the layer then, and the other terminal is not.
+  const own = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'];
   return through(f,
-    [`echo %* | findstr /C:"${place}" >nul && "${gitExe}" -C "${f.root}" ${other} >nul 2>nul`, `"${gitExe}" %*`],
-    [`case "$*" in *"${place}"*) "${gitExe}" -C "${f.root}" ${other} >/dev/null 2>&1;; esac`, `exec "${gitExe}" "$@"`], args);
+    [`echo %* | findstr /C:"${place}" >nul || goto run`, 'setlocal', ...own.map(name => `set ${name}=`), `"${gitExe}" -C "${f.root}" ${other} >nul 2>nul <nul`, 'endlocal', ':run', `"${gitExe}" %*`],
+    [`case "$*" in *"${place}"*) env ${own.map(name => `-u ${name}`).join(' ')} "${gitExe}" -C "${f.root}" ${other} >/dev/null 2>&1 </dev/null;; esac`, `exec "${gitExe}" "$@"`], args);
 }
 export const rules = (f: Fixture): string[] => readFileSync(join(f.root, '.git/info/exclude'), 'utf8').split('\n').filter(line => line.startsWith('/'));
