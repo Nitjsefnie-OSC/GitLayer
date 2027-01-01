@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GitLayer for GitHub
 // @namespace    https://github.com/rabrunos/GitLayer
-// @version      0.2.1
+// @version      0.3.0
 // @description  Shows GitLayer layers on GitHub. View only: it never creates, changes, commits or deletes anything.
 // @author       rabrunos
 // @homepageURL  https://github.com/rabrunos/GitLayer
@@ -57,7 +57,7 @@
   const MASK = `url("data:image/svg+xml,${encodeURIComponent(
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${LAYERS.map((d) => `<path d="${d}"/>`).join('')}</svg>`)}")`;
 
-  const CSS = `
+  const STYLE = `
     /* These need no script: GitHub's own markup says when a notice or a comparison is about a layer. */
     :root:not([data-gitlayer-off~="notices"]) :is([data-component="Flash"], [data-component="Banner"], .flash):has(a[href*="/tree/${PREFIX}"]) { display: none !important; }
     :root:not([data-gitlayer-off~="compare"]) body:has(${SELECTOR}[aria-label^="${PREFIX}"]) [class*="BranchInfoBarContainer"] { display: none !important; }
@@ -68,9 +68,9 @@
     table[data-gitlayer-over] tr.react-directory-row:not([data-gitlayer]) .react-directory-filename-cell::after,
     :root[data-gitlayer-over] body:has(${SELECTOR}[aria-label^="${PREFIX}"]) h1[id*="file-name-id"]::after {
       content: ""; display: inline-block; flex: none; width: 14px; height: 14px; vertical-align: -2px;
-      background: var(--fgColor-muted); mask: ${MASK} center / contain no-repeat;
+      background: var(--gitlayer-color, var(--fgColor-muted)); mask: ${MASK} center / contain no-repeat;
     }
-    [data-gitlayer-name]::before { margin-right: 6px; background: currentColor; }
+    [data-gitlayer-name]::before { margin-right: 6px; background: var(--gitlayer-color, currentColor); }
     button:has([data-gitlayer-name]) .octicon-git-branch { display: none; }
     button:has([data-gitlayer-name]) [data-component="leadingVisual"] { margin: 0; }
     h1[id*="file-name-id"]::after { margin-left: 8px; }
@@ -105,6 +105,7 @@
     .gitlayer-menu label { display: flex; align-items: center; gap: 8px; padding: 0 8px; border-radius: 6px; font-weight: 400; cursor: pointer; }
     .gitlayer-menu label:not(:only-child) { flex: none; }
     .gitlayer-menu label:only-child { flex: 1; padding-block: 6px; }
+    .gitlayer-menu li .gitlayer-mark { margin-right: 8px; }
     .gitlayer-menu li a {
       flex: 1; min-width: 0; padding: 6px 8px; border-radius: 6px; color: inherit; text-decoration: none;
       overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -185,9 +186,27 @@
   const decode = (path) => { try { return decodeURIComponent(path); } catch { return path; } };
   const isLayer = (ref) => ref.startsWith(PREFIX);
   const label = (layer) => layer.slice(PREFIX.length);
-  const mark = (layer) => element('span', { class: 'gitlayer-mark', title: layer });
+  const mark = (layer, layers) => element('span', { class: 'gitlayer-mark', title: layer, style: `--gitlayer-color: ${colorOf(layer, layers)}` });
   const makeTime = (date) => element('relative-time', { datetime: date, tense: 'past' }, new Date(date).toLocaleDateString('en-US'));
   const layersPage = (repo) => `/${repo}/branches/all?query=${encodeURIComponent(PREFIX)}`;
+
+  const COLORS = CSS.supports('color', 'oklch(from red l c h)');
+
+  /**
+   * Each layer has a color of its own, from its place in the list: orange, blue, green, pink and so on, without an end.
+   * The golden angle keeps the next one far from all the others. The lightness is the one of the theme's own text, so it fits every theme.
+   */
+  function colorOf(layer, layers) {
+    const index = layers.indexOf(layer);
+    if (!COLORS || index < 0) return 'var(--fgColor-muted)';
+    const hue = (((55 - index * 137.508) % 360) + 360) % 360;
+    const tone = [0.07, 0.17, -0.03][Math.floor(index / 8) % 3]; // after eight layers the hues get closer, and the tone tells them apart
+    return `oklch(from var(--fgColor-muted) calc(l + ${tone}) 0.13 ${hue.toFixed(1)})`;
+  }
+
+  function setColor(node, color) {
+    if (node.style.getPropertyValue('--gitlayer-color') !== color) node.style.setProperty('--gitlayer-color', color);
+  }
 
   /** Git's own order: folders first, compared as `name/`, then files. */
   const sortKey = (name, folder) => (folder ? `0${name}/` : `1${name}`);
@@ -284,9 +303,9 @@
     return { ref, path: rest.slice(ref.length + 1) };
   }
 
-  function readAddress() {
-    const match = /^\/([^/]+\/[^/]+)(?:\/(tree|blob|blame)\/(.+?))?\/?$/.exec(location.pathname);
-    return match && { repo: match[1], folder: (match[2] ?? 'tree') === 'tree', rest: decode(match[3] ?? ''), over: new URLSearchParams(location.search).get(OVER) };
+  function readAddress({ pathname, search } = location) {
+    const match = /^\/([^/]+\/[^/]+)(?:\/(tree|blob|blame)\/(.+?))?\/?$/.exec(pathname);
+    return match && { repo: match[1], folder: (match[2] ?? 'tree') === 'tree', rest: decode(match[3] ?? ''), over: new URLSearchParams(search).get(OVER) };
   }
 
   function readTable() {
@@ -368,6 +387,44 @@
 
   // ---------- moving between pages ----------
 
+  // The last thing the person did: 'choose' a branch by its name, go through the 'history', or something else.
+  // The branch menu loads the whole page again, so the choice is kept for the next one.
+  let action = session.get('choosing') ? 'choose' : performance.getEntriesByType('navigation')[0]?.type === 'navigate' ? null : 'history';
+  session.set('choosing', null);
+
+  function onAction(event) {
+    if (!event.isTrusted) return;
+    const choosing = event.type !== 'popstate' && (event.target.closest?.('.gitlayer-menu')
+      || (document.querySelector(`${SELECTOR}[aria-expanded="true"]`) && !event.target.closest?.('main')));
+    action = choosing ? 'choose' : event.type === 'popstate' ? 'history' : null;
+    session.set('choosing', choosing ? true : null);
+  }
+
+  /** The page this one was opened from, when it was in the same repository. Undefined when unknown. */
+  function opener(repo) {
+    if (!document.referrer.startsWith(`${location.origin}/`)) return undefined;
+    const before = readAddress(new URL(document.referrer));
+    const known = before?.over && before.repo === repo && readBranches(repo);
+    return known ? { repo, branches: known.branches, ref: resolve(before.rest, known.branches).ref, base: before.over } : undefined;
+  }
+
+  /**
+   * GitHub's own links lead to the layer by itself, and not all of them can be caught: its file tree, its tabs, a link opened in another tab.
+   * When one of them is followed from a layer shown over a branch, the branch stays selected. Only choosing another one changes it.
+   */
+  function stayOver() {
+    const address = readAddress();
+    if (!address?.rest || action === 'history' || (address.over && action !== 'choose')) return;
+    const from = last ?? opener(address.repo);
+    if (!from?.base || from.base === from.ref || from.repo !== address.repo) return;
+    const { ref, path } = resolve(address.rest, from.branches);
+    const search = new URLSearchParams(location.search);
+    if (action === 'choose' && ref !== from.ref) search.delete(OVER); // the branch menu keeps the rest of the address
+    else if (action !== 'choose' && ref === from.ref && path) search.set(OVER, from.base);
+    else return;
+    history.replaceState(history.state, '', `${location.pathname}${search.size ? `?${search}` : ''}${location.hash}`);
+  }
+
   /** Opens another file or folder the way GitHub does, without loading the whole page again. */
   function visit(href) {
     const { ref } = resolve(decode(new URL(href, location.origin).pathname).split('/').slice(4).join('/'), last?.branches ?? []);
@@ -412,20 +469,23 @@
 
   /** "layer/ia" becomes the layers icon and "ia" wherever GitHub names a branch. */
   function drawNames(page) {
+    // The Branches pages show no files.
+    const layersHere = () => page?.layers ?? readBranches(location.pathname.split('/').slice(1, 3).join('/'))?.layers ?? [];
     const places = `.ref-selector-button-text-container, :is([role="menuitemradio"], [role="option"]) [class*="HighlightedText"], [class*="prc-BranchName-BranchName"]`;
     for (let node of document.querySelectorAll(places)) {
       const selector = node.closest(SELECTOR);
       while (node.childNodes.length === 1 && node.firstElementChild) node = node.firstElementChild;
-      let named = false;
+      let named = null;
       // While searching, GitHub splits the name to highlight what was typed: leave it whole.
       if (node.childNodes.length === 1 && node.firstChild.nodeType === Node.TEXT_NODE) {
         retext(node.firstChild, (original) => {
           if (selector && page?.base && original === page.ref) return page.base;
-          named = on('names') && isLayer(original);
+          if (on('names') && isLayer(original)) named = original;
           return named ? label(original) : original;
         });
       }
-      if (node.hasAttribute('data-gitlayer-name') !== named) node.toggleAttribute('data-gitlayer-name', named);
+      if (node.hasAttribute('data-gitlayer-name') !== Boolean(named)) node.toggleAttribute('data-gitlayer-name', Boolean(named));
+      if (named) setColor(node, colorOf(named, layersHere()));
     }
   }
 
@@ -555,7 +615,7 @@
         // The open file goes away with its layer.
         if (!checked && page.ref === layer) visit(linkTo(page, page.base, '', true));
       }, { 'aria-label': `Show files from ${label(layer)}` });
-      const link = element('a', { href: `/${page.repo}/tree/${encode(layer)}`, title: layer, 'data-gitlayer-link': true }, label(layer));
+      const link = element('a', { href: `/${page.repo}/tree/${encode(layer)}`, title: layer, 'data-gitlayer-link': true }, mark(layer, page.layers), label(layer));
       list.append(element('li', {}, element('label', {}, check), link));
     }
     return [element('p', {}, 'Check a layer to show its files here.'), list];
@@ -620,7 +680,7 @@
       return element('td', { class: className, colspan: span }, element('div', { class: 'react-directory-filename-column' },
         folder ? svg(FOLDER, 16, 'octicon-file-directory-fill icon-directory') : svg(FILE, 16, 'octicon-file color-fg-muted'),
         element('div', { class: 'overflow-hidden' }, element('div', { class: 'react-directory-filename-cell gitlayer-name' },
-          element('div', { class: 'react-directory-truncate' }, link), mark(layer)))));
+          element('div', { class: 'react-directory-truncate' }, link), mark(layer, page.layers)))));
     };
     const message = element('div', { class: 'react-directory-commit-message' });
     const age = element('div', { class: 'react-directory-commit-age' });
@@ -651,7 +711,7 @@
       return { row, name, key: sortKey(name, Boolean(row.querySelector('.icon-directory'))) };
     });
     const entries = layerEntries(page, new Set(own.map(({ name }) => name)));
-    const state = JSON.stringify([page.repo, page.ref, page.path, page.base, own.map(({ key }) => key), entries]);
+    const state = JSON.stringify([page.repo, page.ref, page.path, page.base, own.map(({ key }) => key), entries, page.layers]);
     // GitHub may have drawn the list again without these rows, or left them behind in another one.
     if (state === drawnRows && old.length === entries?.length && old.every((row) => row.parentElement === body)) return;
     clear();
@@ -699,7 +759,7 @@
       for (let depth = folder ? names.length : names.length - 1; depth > 0; depth -= 1) tree.open.add(names.slice(0, depth).join('/'));
       tree.active = active;
     }
-    const state = JSON.stringify([files.key, active, [...tree.open]]);
+    const state = JSON.stringify([files.key, active, [...tree.open], page.layers]);
     if (created || state !== tree.state) {
       const focused = list.contains(document.activeElement) ? document.activeElement.dataset.path : null;
       const items = [];
@@ -729,7 +789,7 @@
     element('span', { class: 'gitlayer-toggle' }, ...(node.folder ? [svg(CHEVRON, 12)] : [])),
     element('a', { class: 'gitlayer-entry', tabindex: '-1', 'data-gitlayer-link': true, title: node.layer ? `${node.name} (${node.layer})` : node.name, href: linkTo(page, node.layer ?? page.base, node.path, node.folder) },
       node.folder ? svg(open ? FOLDER_OPEN : FOLDER, 16, 'icon-directory') : svg(FILE, 16),
-      element('span', {}, node.name), ...(node.layer ? [mark(node.layer)] : [])));
+      element('span', {}, node.name), ...(node.layer ? [mark(node.layer, page.layers)] : [])));
   }
 
   function scroller(node) {
@@ -931,14 +991,15 @@
     scheduled = false;
     const root = document.documentElement;
     if (!root) return;
-    if (!style?.isConnected) root.append(style ??= element('style', {}, CSS));
+    if (!style?.isConnected) root.append(style ??= element('style', {}, STYLE));
     const disabled = [...off].join(' ') || null;
     if (root.getAttribute('data-gitlayer-off') !== disabled) { if (disabled) root.setAttribute('data-gitlayer-off', disabled); else root.removeAttribute('data-gitlayer-off'); }
 
     let page = null;
-    try { page = readPage(); if (!page) prepare(); } catch (error) { console.debug('GitLayer:', error); }
+    try { stayOver(); page = readPage(); if (!page) prepare(); } catch (error) { console.debug('GitLayer:', error); }
     const over = Boolean(page?.base && page.base !== page.ref);
     if (root.hasAttribute('data-gitlayer-over') !== over) root.toggleAttribute('data-gitlayer-over', over);
+    if (over) setColor(root, colorOf(page.ref, page.layers)); // the open file or folder is of this layer
     if (menu && menu.address !== location.href) closeMenu();
     // One part that no longer fits GitHub's page must not stop the others.
     for (const part of [drawButtons, drawCount, drawReadme, drawTable, drawTree, drawBranches, drawNames, placeMenu]) {
@@ -954,6 +1015,7 @@
 
   new MutationObserver(schedule).observe(document, { childList: true, subtree: true, characterData: true });
   addEventListener('popstate', schedule);
+  for (const type of ['popstate', 'pointerdown', 'keydown']) addEventListener(type, onAction, true);
   addEventListener('resize', schedule);
   addEventListener('click', onClick, true);
   addEventListener('scroll', (event) => {
