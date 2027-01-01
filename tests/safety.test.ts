@@ -376,3 +376,92 @@ test('an update that needs a hidden file with a staged change stops before touch
   assert.match(f.read('notes.md'), /<<<<<<<[\s\S]*two[\s\S]*staged/);
   assert.equal(f.read('a.md'), 'edited\n');
 }));
+
+/** Turns the layer on or off, and runs the command that it gives to keep the commit that it leaves behind. */
+function keepLeft(f: Fixture, command: string, subject: string, name: string): string {
+  const { status, stderr } = f.layer([command, 'ai'], { ok: false });
+  const [, hash] = new RegExp(`^Layer ai left behind 1 commit that is in no branch: (\\w+) ${subject}\n  To keep it in a new branch: git branch <new-name> \\1$`, 'm').exec(stderr) ?? [];
+  assert.deepEqual([status, typeof hash], [0, 'string'], stderr);
+  f.git(['branch', name, hash!]);
+  return f.git(['show', `${name}:a.md`]);
+}
+
+test('a layer whose branch went to another history says which commits it left behind, unless a branch has them', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  for (const text of ['two', 'three']) {
+    f.write('a.md', `${text}\n`);
+    f.layer(['commit', 'ai', '-am', text]);
+  }
+  f.git(['branch', '-f', 'layer/ai', 'layer/ai~1']);
+  assert.equal(keepLeft(f, 'on', 'three', 'kept'), 'three\n');
+  assert.equal(f.read('a.md'), 'two\n');
+  f.git(['branch', '-f', 'layer/ai', 'kept']);
+  assert.equal(f.layer(['on', 'ai'], { ok: false }).stderr, '');
+  f.git(['branch', '-f', 'layer/ai', 'layer/ai~1']);
+  assert.equal(f.layer(['on', 'ai'], { ok: false }).stderr, '');
+  f.git(['branch', '-D', 'kept']);
+  f.git(['branch', '-f', 'layer/ai', 'layer/ai~1']);
+  assert.equal(keepLeft(f, 'off', 'two', 'again'), 'two\n');
+  f.layer(['on', 'ai']);
+  f.git(['branch', '-f', 'layer/ai', 'again']);
+  f.git(['branch', '-D', 'again']);
+  f.layer(['on', 'ai']);
+  f.write('a.md', 'four\n');
+  f.layer(['commit', 'ai', '-am', 'four']);
+  f.git(['branch', '-f', 'layer/ai', 'layer/ai~2']);
+  assert.match(f.layer(['off', 'ai'], { ok: false }).stderr, /^Layer ai left behind 2 commits that are in no branch, the last one: (\w+) four\n.* git branch <new-name> \1$/m);
+}));
+
+test('a commit made in the folder of the context is not lost without a word', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  const cwd = join(f.root, '.git/layers/ai');
+  const commit = (text: string): void => {
+    f.git(['restore', '.'], { cwd });
+    writeFileSync(join(cwd, 'a.md'), `${text}\n`);
+    f.git(['commit', '-qam', text], { cwd });
+  };
+  commit('inside');
+  assert.match(f.layer(['status']), /^ai: active;.* not at the last commit of its branch: run on again$/m);
+  assert.equal(keepLeft(f, 'on', 'inside', 'kept'), 'inside\n');
+  assert.deepEqual([f.read('a.md'), state(f, 'ai').modified, f.layer(['off', 'ai'], { ok: false }).stderr], ['one\n', [], '']);
+  f.layer(['on', 'ai']);
+  commit('again');
+  const { stderr } = f.git(['switch', 'layer/ai'], { ok: false });
+  assert.match(stderr + f.layer(['status'], { ok: false }).stderr, /^Layer ai left behind 1 commit that is in no branch: \w+ again$/m);
+}));
+
+test('files that somebody left in the folder of the context are not deleted with it', () => inRepo(f => {
+  branch(f, 'other', { 'b.md': 'other\n' });
+  seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
+  const cwd = join(f.root, '.git/layers/ai');
+  f.git(['restore', '.'], { cwd });
+  f.write('a.md', 'two\n');
+  f.layer(['commit', 'ai', '-am', 'two']);
+  assert.doesNotMatch(f.layer(['status']), /only for Git/, 'the files there are the ones of an older commit');
+  f.git(['switch', '-q', 'layer/ai']);
+  f.git(['switch', '-q', 'main']);
+  f.layer(['on', 'ai']);
+
+  writeFileSync(join(cwd, 'a.md'), 'mine\n');
+  writeFileSync(join(cwd, 'new.md'), 'mine\n');
+  const kept = (): void => assert.deepEqual(['a.md', 'new.md'].map(file => readFileSync(join(cwd, file), 'utf8')), ['mine\n', 'mine\n']);
+  assert.match(f.layer(['status']), /^  Files of yours that are in no commit, in a folder that is only for Git: a\.md, new\.md$/m);
+  assert.notEqual(f.git(['switch', 'layer/ai'], { ok: false }).status, 0, 'Git refuses to select the branch');
+  const off = f.layer(['off', 'ai'], { ok: false });
+  assert.deepEqual([off.status, f.read('a.md')], [1, 'two\n']);
+  assert.match(off.stderr, /\.git\/layers\/ai has files of yours that are in no commit: a\.md, new\.md\. .*Nothing was changed/);
+  kept();
+  // An update that has to start over makes the folder again.
+  f.git(['switch', '-q', 'other']);
+  pull(f, { 'b.md': 'two\n' });
+  const on = f.layer(['on', 'ai'], { ok: false });
+  assert.deepEqual([on.status, f.read('a.md')], [1, 'two\n']);
+  assert.match(on.stderr, /git layer on would delete it/);
+  kept();
+  for (const file of ['a.md', 'new.md']) unlinkSync(join(cwd, file));
+  f.layer(['on', 'ai']);
+  f.git(['switch', '-q', 'main']);
+  f.layer(['off', 'ai']);
+  assert.equal(existsSync(cwd), false);
+  assert.equal(f.git(['show', 'layer/ai:b.md']), 'two\n');
+}));
