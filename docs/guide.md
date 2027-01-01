@@ -86,7 +86,7 @@ That branch does not have the project's `.gitignore`. What it kept out, such as 
 
 The same layer can be on in more than one worktree. After a commit in one, `git layer status` in the others says that the branch moved, and `git layer on ai` updates them.
 
-**Turn layers off before deleting a worktree.** Git deletes their uncommitted edits with the folder, without a warning.
+**Turn layers off before deleting a worktree.** Git deletes their edits with the folder, without a warning. What was staged with `git layer add` is kept in a commit, and the next `git layer` command says which one.
 
 ## Bring files back
 
@@ -94,7 +94,7 @@ The same layer can be on in more than one worktree. After a commit in one, `git 
 | --- | --- |
 | Files of the layer disappeared (`git clean -x`, or deleted by hand) | `git layer restore ai <files>`. `git layer status` lists them. With `.` it also discards your edits in the other files |
 | You want to discard an edit | `git layer restore ai <file>` |
-| `git add -f`, or a `!` rule, put a layer's file in the main branch | `git rm --cached <file>`, commit that if the file was in a commit, then `git layer on ai` |
+| `git add -f`, or a `!` rule, put a layer's file in the main branch | If it was a `!` rule, change that rule first. Then `git rm --cached <file>`, commit that if the file was in a commit, and `git layer on ai` |
 | An update could not replace a file | Close the program that has it open and run `git layer on ai` again |
 | The layer's branch was deleted | The command that `git layer off ai` shows |
 | The computer stopped in the middle of `on` or `off` | Run the same command again |

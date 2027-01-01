@@ -6,10 +6,10 @@ GitLayer is experimental. This page lists what is known, most important first.
 
 To regular Git, the files of a layer are ignored files, and **Git overwrites or deletes ignored files without asking**. It has no way to mark one as "ask first". What is staged with `git layer add` or committed to the layer is safe. What is only on disk can be lost when:
 
-- **You switch to a branch that has the same path**, or that has a file where the layer has a folder. Run `git layer add` or commit first: what is staged comes back.
+- **You switch to a branch that has the same path**, or that has a file where the layer has a folder. Run `git layer add` or commit first: what is staged comes back. A file in conflict comes back as the update left it, without what you had already solved.
 - **You run `git switch layer/<name>` right after an edit.** Run `git layer status` first, and Git refuses.
 - **Another Git command brings the same path:** `merge` (also when you abort it), `pull`, `rebase`, `cherry-pick`, `revert`, `am`, `stash pop`, `reset --hard`, `checkout <commit> -- <file>` or `restore --source`. It is the same case as the branch switch, mostly without a message.
-- **You run `git clean -x` or `-X`.** Commit first; `git layer restore <name> .` brings back what was committed. `git clean` without them does not touch layers, except files that a `!` rule in a `.gitignore` shows to Git: with `.claude/*` and `!.claude/settings.json`, that file is not protected.
+- **You run `git clean -x` or `-X`, or `git stash -a`.** Commit first; `git layer restore <name> .` brings back what was committed. `git clean` without them does not touch layers, except files that a `!` rule in a `.gitignore` shows to Git: with `.claude/*` and `!.claude/settings.json`, that file is not protected.
 - **You delete a worktree where a layer is on**, with `git worktree remove` or a program that does it. Run `git layer off` first. The same goes for `git submodule deinit` with a layer inside the submodule.
 - **The folder of a layer file is out of the project's `git sparse-checkout`.** `set`, `add`, `reapply` and `clean` of that command delete the file.
 - **An `on` or `off` was interrupted and you switch branches before finishing it.** `git layer status` shows it. Run the same command again first.
@@ -32,7 +32,7 @@ It can also happen to files that are not the layer's:
 - `git mv` of a folder takes the layer's files that are inside. To the layer they were deleted: move them back, or add them in the new place with `git layer add`.
 - `git layer add` and `commit` wait for a Git command that is writing in the project, and refuse after two seconds. An open `git commit -a` counts as one.
 - With a layer on, each switch to another commit also runs GitLayer, which makes it slower.
-- The hook needs a Git that reads hooks from its configuration. It was checked with 2.56. An older Git ignores it, and hidden files come back with `git layer on`.
+- The hook needs a Git that reads hooks from its configuration. It was checked with 2.56. An older Git, such as the one inside some programs, ignores it. Then hidden files only come back with `git layer on`, and after you visit `layer/<name>` the rules stay until the next `git layer` command: a new file of yours with one of those paths is not in `git status`, and Git replaces it without asking.
 - `git worktree list` shows the layers that are on.
 - `git layer restore` refuses to write where there is a file or folder that is not the layer's, and options of `git restore` that it does not know.
 - An update stops when a hidden file has a staged change, or when something of yours is where one of the layer's files was. The message says how to continue.

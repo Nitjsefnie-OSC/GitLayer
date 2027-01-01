@@ -84,7 +84,7 @@ fn describe(layer: &LayerStatus) -> String {
 /// How to finish an update that changed the same place as the user's edits.
 fn explain_conflict(name: &str, conflicts: &[Conflict]) -> String {
     let some = |wanted: &dyn Fn(&&Conflict) -> bool| list(conflicts.iter().filter(wanted).map(|item| &item.path));
-    let (files, taken) = (some(&|item| !item.taken), some(&|item| item.taken));
+    let (files, taken) = (some(&|item| !item.taken && !item.missing), some(&|item| item.taken));
     let (deleted, kept) = (some(&|item| !item.taken && item.deleted), some(&|item| !item.taken && !item.deleted));
     let mut lines = Vec::new();
     if !files.is_empty() {
@@ -99,6 +99,12 @@ fn explain_conflict(name: &str, conflicts: &[Conflict]) -> String {
     if !kept.is_empty() {
         let kept = literal_list(conflicts.iter().filter(|item| !item.taken && !item.deleted).map(|item| &item.path));
         lines.push(format!("  To give up your edits instead: git layer restore {name} --staged --worktree {kept}"));
+    }
+    if conflicts.iter().any(|item| item.missing && !item.taken) {
+        let missing = || conflicts.iter().filter(|item| item.missing && !item.taken).map(|item| &item.path);
+        lines.push(format!("  In conflict, and not on disk, because Git took them away with a branch that had the same path: {}", list(missing())));
+        lines.push(format!("  To bring them back, with both versions marked: git layer restore {name} --merge {}", literal_list(missing())));
+        lines.push(format!("  A copy of your edits: git stash show -p \"{}\"", edits_of(name)));
     }
     if !taken.is_empty() {
         lines.push(format!("  In conflict, but the file on disk is the one of the selected branch: {taken}"));
@@ -145,10 +151,13 @@ fn explain_hidden(layer: &LayerStatus) -> Vec<String> {
         lines.push(format!("  Also added to {branch}, with git add -f or because of a ! rule in .gitignore: {staged}"));
         lines.push(format!("  To leave it only in the layer: git rm --cached {staged}, then git layer on {name}"));
     }
-    let yours = list(layer.hidden.iter().filter(|file| file.by.as_deref() == Some("untracked file")).map(|file| &file.path));
-    if !yours.is_empty() {
-        lines.push(format!("  Files of yours are in the place of the layer's: {yours}"));
-        lines.push(format!("  To put yours in the layer: git layer add {name} {yours}"));
+    let yours = || layer.hidden.iter().filter(|file| file.by.as_deref() == Some("untracked file"));
+    if yours().next().is_some() {
+        lines.push(format!("  Files of yours are in the place of the layer's: {}", list(yours().map(|file| &file.path))));
+        // The layer cannot have a file and a folder with the same name.
+        if yours().any(|file| !file.other_kind) {
+            lines.push(format!("  To put yours in the layer: git layer add {name} {}", list(yours().filter(|file| !file.other_kind).map(|file| &file.path))));
+        }
         lines.push(format!("  To use the layer's: move yours to another place, then git layer on {name}"));
     }
     lines
@@ -171,12 +180,18 @@ fn print_overruled(files: &[String]) {
 
 /// Printed by Git after a switch, so it only speaks when a layer changed.
 fn print_switch(reports: &[SwitchReport]) {
-    for SwitchReport { name, branch, selected, hidden, back } in reports {
+    for SwitchReport { name, branch, selected, hidden, unfinished, back } in reports {
         if *selected {
             say(&format!("Layer {name}: its branch was selected, so it is no longer active as a layer."));
         }
+        let branch = if branch.is_empty() { "this commit" } else { branch };
+        if !unfinished.is_empty() {
+            say(&format!(
+                "Layer {name}: {branch} has its own version of {}, which was in conflict. What you had done to solve it was replaced. When you leave, git layer status says how to go on.",
+                engine::preview(unfinished)
+            ));
+        }
         if !hidden.is_empty() {
-            let branch = if branch.is_empty() { "this commit" } else { branch };
             say(&format!(
                 "Layer {name}: {branch} has its own version of {}. The layer's version comes back when you leave; edits that were not in git layer add were replaced.",
                 engine::preview(hidden)
@@ -377,6 +392,9 @@ fn run() -> Result<i32> {
     match command.as_str() {
         // Called by Git itself, through the hook that exists while a layer is active.
         "after-switch" => print_switch(&core.after_switch()?),
+        "create" | "on" | "off" if !rest.is_empty() => {
+            return fail(format!("git layer {command} takes the name of one layer, and nothing else: {}", rest.join(" ")));
+        }
         "create" => {
             let commit = core.create(name)?;
             say(&format!("{shown}: {commit}"));
@@ -393,6 +411,14 @@ fn run() -> Result<i32> {
             }
             let result = core.add(name, &rest, force)?;
             say(&format!("{shown}: {} updated, {} new files staged", result.updated, result.added));
+            if !result.deleted.is_empty() {
+                say(&format!("  Deleted from the layer, because they are not on disk: {}", engine::preview(&result.deleted)));
+                say(&format!("  To bring them back: git layer restore {shown} --staged --worktree {}", literal_list(&result.deleted)));
+            }
+            if !result.in_the_way.is_empty() {
+                let files = engine::preview(&result.in_the_way);
+                say(&format!("  Not added, because a hidden file of the layer has the same place, and it cannot have both: {files}"));
+            }
             if !result.empty.is_empty() && !force {
                 let folders = list(&result.empty);
                 say(&format!("  Nothing to add in {folders}\n  For a file that the project ignores: git layer add -f {shown} <file>"));

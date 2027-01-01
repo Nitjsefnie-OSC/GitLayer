@@ -25,8 +25,12 @@ static WORKTREE: OnceLock<String> = OnceLock::new();
 /// user would write them over newer work: to the project, the files of a layer are ignored ones. And not in `refs/worktree`:
 /// `git gc` in another worktree deletes what is only there.
 pub fn edits_of(name: &str) -> String {
-    let own = WORKTREE.get().filter(|own| !own.is_empty()).map(|own| format!("{own}/")).unwrap_or_default();
-    format!("refs/gitlayer/{name}/{own}edits")
+    edits_in(WORKTREE.get().map_or("", String::as_str), name)
+}
+
+/// The same, for a worktree by its context inside the shared folder of the repository.
+fn edits_in(worktree: &str, name: &str) -> String {
+    if worktree.is_empty() { format!("refs/gitlayer/{name}/edits") } else { format!("refs/gitlayer/{name}/{worktree}/edits") }
 }
 
 /// What `on` did.
@@ -42,9 +46,14 @@ pub struct OnResult {
     pub unwatched: String,
 }
 
+#[derive(Default)]
 pub struct AddResult {
     pub updated: usize,
     pub added: usize,
+    /// Files that the layer does not have any more, because they are not on disk.
+    pub deleted: Vec<String>,
+    /// New files where the layer has a hidden folder, or the opposite: it cannot have both.
+    pub in_the_way: Vec<String>,
     /// What Git complained about while it looked for new files.
     pub skipped: String,
     /// Requested folders where the layer has nothing and there was nothing to add.
@@ -66,6 +75,8 @@ pub struct Conflict {
     pub deleted: bool,
     /// The selected branch has the path now: the file on disk is the branch's, without the marks of the conflict.
     pub taken: bool,
+    /// A branch had the path, and Git took the file away when leaving it.
+    pub missing: bool,
 }
 
 pub struct HiddenFile {
@@ -74,6 +85,8 @@ pub struct HiddenFile {
     pub by: Option<String>,
     /// The branch does not have it in a commit yet: it was only staged there, with `git add`.
     pub only_staged: bool,
+    /// What the user has there is a folder, or is in the place of its folder.
+    pub other_kind: bool,
 }
 
 /// What a branch switch did to an active layer.
@@ -82,6 +95,8 @@ pub struct SwitchReport {
     pub branch: String,
     pub selected: bool,
     pub hidden: Vec<String>,
+    /// In conflict when the branch took their place.
+    pub unfinished: Vec<String>,
     pub back: Vec<String>,
 }
 
@@ -168,6 +183,14 @@ struct Worktree {
     branch: String,
 }
 
+/// The context of a layer in a worktree that is not there any more.
+struct Orphan {
+    path: String,
+    /// The worktree, as Git calls it.
+    owner: String,
+    name: String,
+}
+
 struct HeadEvent {
     commit: String,
     id: String,
@@ -215,7 +238,7 @@ pub struct GitLayer {
     /// What reconciling did, for the report after a switch.
     reports: Vec<SwitchReport>,
     /// Contexts whose worktree folder the user deleted.
-    orphans: Vec<String>,
+    orphans: Vec<Orphan>,
     /// Markers of operations this command started.
     started: Vec<String>,
     /// `info/exclude` as this command last read or wrote it.
@@ -437,6 +460,18 @@ fn excludes(path: &str) -> bool {
     }
 }
 
+/// Whether `git commit` takes files from disk with these arguments: with `-a`, or with paths.
+fn commits_from_disk(args: &[String]) -> bool {
+    // The letters that come after one of the others are its value.
+    let all = |letters: &str| letters.find(['a', 'm', 'F', 'C', 'c', 't', 'u', 'S']).is_some_and(|at| letters[at..].starts_with('a'));
+    !commit_paths(args).is_empty() || args.iter().any(|arg| arg == "--all" || (arg.starts_with('-') && !arg.starts_with("--") && all(&arg[1..])))
+}
+
+/// Whether a path is this folder, or something inside it. The empty one is the whole project.
+fn is_inside(folder: &str, file: &str) -> bool {
+    folder.is_empty() || file.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 fn layer_name(given: Option<&str>) -> Result<String> {
     match given.map(|name| name.strip_prefix("layer/").unwrap_or(name)) {
         None | Some("") => fail("Which layer? Give its name."),
@@ -649,6 +684,13 @@ fn mark_reserved(layer: &ActiveLayer, wanted: bool) -> Result<()> {
     }
 }
 
+/// What HEAD had says which files Git wrote and took away, except after these: a conflict, or something that was given up, can
+/// bring files of other commits.
+fn beyond_head(subject: &str) -> bool {
+    let known = ["commit: ", "commit (amend): ", "commit (initial): ", "checkout: ", "clone: ", "Branch: "];
+    !known.iter().any(|start| subject.starts_with(start)) && !subject.ends_with(": Fast-forward")
+}
+
 /// A `git layer commit` is running in this context.
 fn is_committing(layer: &ActiveLayer) -> Result<bool> {
     Ok(files::read_text(&join(&layer.admin, "layer-commit"))?.is_some_and(|text| running(owner_of(&text))))
@@ -693,15 +735,17 @@ fn read_again(repo: &Repo, stubs: &[Stub]) -> Option<Vec<ActiveLayer>> {
 }
 
 /// Layer contexts that belonged to a worktree whose folder the user deleted.
-fn find_orphans(repo: &Repo, trees: &HashMap<String, Worktree>) -> Result<Vec<String>> {
+fn find_orphans(repo: &Repo, trees: &HashMap<String, Worktree>) -> Result<Vec<Orphan>> {
     let others = join(&repo.common_dir, "worktrees");
     let mut orphans = Vec::new();
     for tree in trees.values() {
         // The name as it is on disk: some folders tell upper from lower case, on Windows too.
         let Some(inside) = files::inside(&others, &absolute("", &tree.path)) else { continue };
         let Some((owner, rest)) = inside.split_once('/') else { continue };
-        if rest.starts_with("layers/") && !exists(&join(&others, owner))? {
-            orphans.push(tree.path.clone());
+        if let Some(name) = rest.strip_prefix("layers/")
+            && !exists(&join(&others, owner))?
+        {
+            orphans.push(Orphan { path: tree.path.clone(), owner: owner.to_owned(), name: name.to_owned() });
         }
     }
     Ok(orphans)
@@ -728,7 +772,7 @@ fn read_files(repo: &Repo, layer: &ActiveLayer) -> Result<Files> {
     for entry in repo.git(["ls-files", "-u", "-z"]).layer(layer).run()?.list() {
         let Some((version, file)) = entry.split_once('\t') else { continue };
         if found.conflicts.last().is_none_or(|last| last.path != file) {
-            found.conflicts.push(Conflict { path: file.to_owned(), deleted: true, taken: false });
+            found.conflicts.push(Conflict { path: file.to_owned(), deleted: true, taken: false, missing: false });
         }
         if version.ends_with(" 2")
             && let Some(last) = found.conflicts.last_mut()
@@ -1067,13 +1111,49 @@ impl GitLayer {
         if exists(&base)? { files::write(&base, commit) } else { Ok(()) }
     }
 
+    /// Git deletes a worktree without looking at its layers, and what was staged there is only in their index.
+    fn keep_staged(&self, orphan: &Orphan) -> Result<()> {
+        let Orphan { path, owner, name } = orphan;
+        let others = join(&self.repo.common_dir, "worktrees");
+        let mut admin = None;
+        for folder in files::subfolders(&others)? {
+            let folder = join(&others, &folder);
+            let stub = files::read_text(&join(&folder, "gitdir"))?.unwrap_or_default();
+            if place(&absolute(&folder, stub.trim_end())) == place(&join(path, ".git")) && exists(&join(&folder, "index"))? {
+                admin = Some(folder);
+            }
+        }
+        let Some(admin) = admin else { return Ok(()) };
+        let (head, files) = (String::new(), Files::default());
+        let layer = ActiveLayer { name: name.clone(), stub: path.clone(), admin, head, attached: false, here: false, files, index: None };
+        if self.repo.git(["diff-index", "--cached", "--quiet", "HEAD"]).layer(&layer).attempt()?.code != 1 {
+            return Ok(());
+        }
+        // With a conflict there is no tree to write. The edits from before it have their own copy.
+        let tree = self.repo.git(["write-tree"]).layer(&layer).attempt()?;
+        if !tree.ok() {
+            return Ok(());
+        }
+        let author = ["user.name=GitLayer", "user.email=gitlayer@localhost"];
+        let message = format!("Staged in layer/{name}, in the deleted worktree {owner}\n");
+        let commit = self.repo.git_with(&author, ["commit-tree", &tree.line(), "-p", "HEAD"]).layer(&layer).input(message).run()?.line();
+        let kept = edits_in(&format!("worktrees/{owner}"), name);
+        self.repo.git(["update-ref", "--create-reflog", "-m", "staged in a deleted worktree", &kept, &commit]).run()?;
+        warn(&format!("The worktree {owner} was deleted with changes staged in layer {name}. They are in this commit: git show \"{kept}\""));
+        Ok(())
+    }
+
     /// Regular Git is in charge: adjusts the layers to what `git switch`, `git add` and others did.
     fn reconcile(&mut self) -> Result<()> {
         let mut changed = false;
         if !self.repo.read_only {
             for orphan in &self.orphans {
+                if let Err(Error(message)) = self.keep_staged(orphan) {
+                    warn(&format!("What was staged in layer {}, in the deleted worktree {}, could not be kept yet: {message}", orphan.name, orphan.owner));
+                    continue;
+                }
                 // Without its folder the context is useless, and it could keep the layer's branch reserved forever.
-                self.repo.git(["worktree", "remove", "--force", "--force", orphan]).attempt()?;
+                self.repo.git(["worktree", "remove", "--force", "--force", &orphan.path]).attempt()?;
                 changed = true;
             }
         }
@@ -1098,7 +1178,7 @@ impl GitLayer {
             if self.branch == branch || (certain && moves.iter().any(visited)) {
                 // It was selected as an ordinary branch: its files already belong to regular Git, so it is no longer an active layer.
                 self.forget(at)?;
-                self.reports.push(SwitchReport { name, branch: self.branch.clone(), selected: true, hidden: vec![], back: vec![] });
+                self.reports.push(SwitchReport { name, branch: self.branch.clone(), selected: true, hidden: vec![], unfinished: vec![], back: vec![] });
                 changed = true;
                 continue;
             }
@@ -1111,11 +1191,20 @@ impl GitLayer {
             let pending: HashSet<&str> = held.conflicts.iter().map(|item| item.path.as_str()).collect();
             let mut taken: Vec<String> = held.visible.iter().filter(|file| !pending.contains(file.as_str()) && self.main.conflicts(file)).cloned().collect();
             let hidden = taken.clone();
+            let mut unfinished = Vec::new();
             if moved {
-                let mut missing = self.repo.git(["diff-files", "--name-only", "--diff-filter=D", "-z"]).layer(&self.layers[at]).run()?.list();
+                unfinished.extend(held.conflicts.iter().map(|item| item.path.clone()).filter(|file| self.main.conflicts(file)));
+                let differ = self.repo.git(["diff-files", "--name-status", "--diff-filter=DM", "-z"]).layer(&self.layers[at]).run()?.list();
                 let known: HashSet<&str> = hidden.iter().map(String::as_str).collect();
-                missing.retain(|file| !pending.contains(file.as_str()) && !known.contains(file.as_str()));
-                if !missing.is_empty() {
+                let left = |file: &String| !pending.contains(file.as_str()) && !known.contains(file.as_str());
+                let of = |kind: &str| -> Vec<String> {
+                    differ.as_chunks::<2>().0.iter().filter(|[status, file]| status == kind && left(file)).map(|[_, file]| file.clone()).collect()
+                };
+                let missing = of("D");
+                taken.extend(self.left_by_merge(moves, &of("M"))?);
+                if moves.iter().any(|event| beyond_head(&event.subject)) {
+                    taken.extend(missing);
+                } else if !missing.is_empty() {
                     // A visited branch had the same path, and Git took it away when leaving. The user did not delete it.
                     let mut commits: Vec<&str> = Vec::new();
                     for event in moves {
@@ -1131,8 +1220,8 @@ impl GitLayer {
                 }
                 self.seen(at)?;
             }
-            if !hidden.is_empty() {
-                self.reports.push(SwitchReport { name, branch: self.branch.clone(), selected: false, hidden, back: vec![] });
+            if !hidden.is_empty() || !unfinished.is_empty() {
+                self.reports.push(SwitchReport { name, branch: self.branch.clone(), selected: false, hidden, unfinished, back: vec![] });
             }
             if !taken.is_empty() {
                 self.hide(at, &taken)?;
@@ -1147,6 +1236,23 @@ impl GitLayer {
             self.watch_switches()?;
         }
         Ok(())
+    }
+
+    /// The ones of these files that have what a merged commit has, byte by byte. Git leaves them so when the project had deleted
+    /// them, and `git rm --cached` does not take them away. They are not edits of the layer.
+    fn left_by_merge(&self, moves: &[HeadEvent], files: &[String]) -> Result<Vec<String>> {
+        let mut found = Vec::new();
+        for event in moves.iter().filter(|event| !files.is_empty() && event.subject.contains("erge")).take(20) {
+            let theirs = format!("{}^2", event.commit);
+            let there: HashSet<String> = self.repo.git(["ls-tree", "-r", "--name-only", "-z", &theirs]).attempt()?.list().into_iter().collect();
+            for file in files.iter().filter(|file| there.contains(*file)) {
+                let whole = self.repo.git(["cat-file", "--filters", &format!("{theirs}:{file}")]).attempt()?;
+                if !found.contains(file) && whole.ok() && files::read(&self.on_disk(file))?.is_some_and(|content| content == whole.bytes) {
+                    found.push(file.clone());
+                }
+            }
+        }
+        Ok(found)
     }
 
     fn hide(&mut self, at: usize, files: &[String]) -> Result<()> {
@@ -1890,7 +1996,7 @@ impl GitLayer {
             let back = self.retry_hidden(at)?;
             if !back.is_empty() {
                 let name = self.layers[at].name.clone();
-                self.reports.push(SwitchReport { name, branch: self.branch.clone(), selected: false, hidden: vec![], back });
+                self.reports.push(SwitchReport { name, branch: self.branch.clone(), selected: false, hidden: vec![], unfinished: vec![], back });
             }
         }
         if self.layers.is_empty() {
@@ -2671,9 +2777,11 @@ impl GitLayer {
         // Git lists a file in conflict more than once.
         let (mut own, mut replaced) = (Vec::new(), Vec::new());
         let (mut once, mut gone) = (HashSet::new(), HashSet::new());
+        let mut deleted = Vec::new();
         for [status, file] in changed?.list().as_chunks::<2>().0 {
             if status == "D" {
                 gone.insert(file.clone());
+                deleted.push(file.clone());
                 if is_folder(file)? {
                     replaced.push(file.clone());
                 }
@@ -2696,21 +2804,23 @@ impl GitLayer {
         // A path ending in a slash is another Git repository inside this one; it does not belong to the layer.
         let untracked = untracked?;
         let skipped = explained(&untracked.err);
-        let free: Vec<String> = untracked
+        // Git would take the hidden file out of the layer, to have a place for the other one.
+        let (behind, names) = (PathSet::new(&layer.files.hidden), layer.files.hidden.iter().map(|file| fold(file)).collect::<HashSet<_>>());
+        let (free, in_the_way): (Vec<String>, Vec<String>) = untracked
             .list()
             .into_iter()
             .filter(|file| !file.ends_with('/') && !self.main.conflicts(file) && !others.conflicts(file))
             .filter(|file| !mine.conflicts(file) && !left.contains(&*fold(file)))
-            .collect();
+            .partition(|file| !behind.conflicts(file) || names.contains(&fold(file)));
         let selected = [own.as_slice(), free.as_slice()].concat();
         let mut empty = Vec::new();
         for (scope, item) in scopes.iter().zip(wanted) {
-            if !self.explain(at, item, scope, &selected, &others)? {
+            if !self.explain(at, item, scope, &selected, &others)? && !in_the_way.iter().any(|file| is_inside(scope, file)) {
                 empty.push(scope.clone());
             }
         }
         if selected.is_empty() {
-            return Ok(AddResult { updated: 0, added: 0, skipped, empty, overruled: Vec::new() });
+            return Ok(AddResult { in_the_way, skipped, empty, ..AddResult::default() });
         }
         for folder in self.links(&selected)? {
             let link = PathSet::new([&folder]);
@@ -2723,8 +2833,7 @@ impl GitLayer {
         let hidden: HashSet<&String> = layer.files.hidden.iter().collect();
         let shown: Vec<String> = free.iter().filter(|file| hidden.contains(file)).cloned().collect();
         // Git reads the files between the two looks at the project. If it changed there, they can be the ones of another branch.
-        let mut before = if shown.is_empty() { HashMap::new() } else { self.staged_hidden(at)? };
-        before.retain(|file, _| shown.contains(file));
+        let before = self.staged_contents(at, &shown.iter().chain(&deleted).collect())?;
         let same = |core: &Self| core.same_project(core.layers[at].files.visible.iter().chain(&selected), "Nothing was staged; run this again.");
         let mut tries = 1;
         while self
@@ -2749,7 +2858,8 @@ impl GitLayer {
             self.reserve(at, true)?;
         }
         self.warn_of_replaced(at, before)?;
-        Ok(AddResult { updated: own.len(), added: free.len(), skipped, empty, overruled: self.overruled(&free)? })
+        let overruled = self.overruled(&free)?;
+        Ok(AddResult { updated: own.len() - deleted.len(), added: free.len(), deleted, in_the_way, skipped, empty, overruled })
     }
 
     /// Takes these files from disk to the index. `shown` were hidden, and a folder is in the place of the `replaced` ones.
@@ -2792,10 +2902,9 @@ impl GitLayer {
     /// As in Git, a requested path that cannot be added is an error, and nothing is staged. A folder can have nothing: the
     /// answer is whether something of the layer is there.
     fn explain(&self, at: usize, given: &str, scope: &str, selected: &[String], others: &PathSet) -> Result<bool> {
-        let inside = |folder: &str, file: &str| folder.is_empty() || file.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
         let layer = &self.layers[at];
         let known = || selected.iter().chain(layer.files.owned().filter(|file| !self.main.conflicts(file)));
-        if known().any(|file| inside(scope, file)) {
+        if known().any(|file| is_inside(scope, file)) {
             return Ok(true);
         }
         // Git takes the path as it was typed, and would find nothing.
@@ -2803,7 +2912,7 @@ impl GitLayer {
             return fail(format!("'{given}' is {name} on disk. Type it with the same capitals."));
         }
         let folder = fold(scope);
-        if let Some(file) = known().find(|file| inside(&folder, &fold(file))) {
+        if let Some(file) = known().find(|file| is_inside(&folder, &fold(file))) {
             let parts = scope.split('/').count();
             return fail(format!("'{given}' is {} in the layer. Type it with the same capitals.", file.split('/').take(parts).collect::<Vec<_>>().join("/")));
         }
@@ -2823,6 +2932,9 @@ impl GitLayer {
         }
         if others.conflicts(scope) {
             return fail(format!("'{given}' belongs to another active layer."));
+        }
+        if PathSet::new(&layer.files.hidden).conflicts(scope) {
+            return fail(format!("'{given}' is in the place of a hidden file of the layer, which cannot have both. Give one of them another name."));
         }
         fail(format!("'{given}' is ignored by Git's rules. To include it: git layer add -f {} {}", layer.name, list([&scope.to_owned()])))
     }
@@ -2865,6 +2977,11 @@ impl GitLayer {
         self.refuse_taken(at, |_| true)?;
         self.refuse_deleted(at, args)?;
         let exposed = self.exposed(at)?;
+        let mut before = HashMap::new();
+        if commits_from_disk(args) {
+            let missing = self.repo.git(["diff-files", "--name-only", "--diff-filter=D", "-z"]).layer(&self.layers[at]).run()?.list();
+            before = self.staged_contents(at, &missing.iter().collect())?;
+        }
         self.same_project(&self.layers[at].files.visible, "Nothing was committed; run this again.")?;
         // The commit hooks of the project run with the layer as their repository. To it, the files of the project are new
         // ones: `git add -A` would take them into the layer, and `git stash -u` would take them off the disk.
@@ -2906,6 +3023,7 @@ impl GitLayer {
         (self.layers[at].head, self.layers[at].attached) = (head, false);
         self.tips.insert(name, tip?.line());
         self.refresh(at)?;
+        self.warn_of_replaced(at, before)?;
         if code != 0 && !self.layers[at].files.conflicts.is_empty() {
             return fail(unresolved(&self.layers[at]));
         }
@@ -3058,7 +3176,7 @@ impl GitLayer {
         Ok(code)
     }
 
-    /// Says where what was staged in files that were hidden is, when the index does not have it any more.
+    /// Says where what was staged is, when neither the disk nor the index has it any more.
     fn warn_of_replaced(&self, at: usize, before: HashMap<String, String>) -> Result<()> {
         if before.is_empty() {
             return Ok(());
@@ -3069,7 +3187,7 @@ impl GitLayer {
             now.iter().filter_map(|entry| entry.split_once('\t')).filter_map(|(version, file)| Some((file, version.split(' ').nth(1)?))).collect();
         for (file, content) in before {
             if !now.contains(&(file.as_str(), content.as_str())) {
-                warn(&format!("{file}: what was staged is not on disk, because the file was hidden. This shows it: git cat-file blob {content}"));
+                warn(&format!("{file}: what was staged is not on disk, and not in the layer now. This shows it: git cat-file blob {content}"));
             }
         }
         Ok(())
@@ -3077,15 +3195,19 @@ impl GitLayer {
 
     /// What is staged in the hidden files, which is not on disk.
     fn staged_hidden(&self, at: usize) -> Result<HashMap<String, String>> {
-        let hidden: HashSet<&String> = self.layers[at].files.hidden.iter().collect();
-        if hidden.is_empty() {
+        self.staged_contents(at, &self.layers[at].files.hidden.iter().collect())
+    }
+
+    /// What is staged in these files.
+    fn staged_contents(&self, at: usize, wanted: &HashSet<&String>) -> Result<HashMap<String, String>> {
+        if wanted.is_empty() {
             return Ok(HashMap::new());
         }
         let ask = ["diff-index", "--cached", "--raw", "--no-abbrev", "--no-renames", "--diff-filter=AMT", "-z", "HEAD"];
         let staged = self.repo.git(ask).layer(&self.layers[at]).run()?.list();
         // :<old mode> <new mode> <old content> <new content> <status>
         let content = |change: &String| change.split(' ').nth(3).unwrap_or_default().to_owned();
-        Ok(staged.as_chunks::<2>().0.iter().filter(|[_, file]| hidden.contains(file)).map(|[change, file]| (file.clone(), content(change))).collect())
+        Ok(staged.as_chunks::<2>().0.iter().filter(|[_, file]| wanted.contains(file)).map(|[change, file]| (file.clone(), content(change))).collect())
     }
 
     /// `git restore` writes without asking, and deletes what is in the way. It must not reach a path where there is
@@ -3217,7 +3339,8 @@ impl GitLayer {
 
     fn conflicts(&self, at: usize) -> Vec<Conflict> {
         let conflicts = &self.layers[at].files.conflicts;
-        conflicts.iter().map(|item| Conflict { taken: self.main.conflicts(&item.path), ..item.clone() }).collect()
+        let missing = |item: &Conflict| !item.deleted && matches!(exists(&self.on_disk(&item.path)), Ok(false));
+        conflicts.iter().map(|item| Conflict { taken: self.main.conflicts(&item.path), missing: missing(item), ..item.clone() }).collect()
     }
 
     /// Who has the path of each hidden file.
@@ -3236,16 +3359,17 @@ impl GitLayer {
         let blocked = PathSet::new(&blocked_folders(&self.repo, hidden)?);
         let mut result = Vec::new();
         for file in hidden {
+            let other_kind = blocked.conflicts(file) || look(&self.on_disk(file))?.is_some_and(|found| found.is_dir());
             let by = if self.main.conflicts(file) {
                 Some(if self.branch.is_empty() { "HEAD".to_owned() } else { self.branch.clone() })
             } else if let Some((name, _)) = others.iter().find(|(_, files)| files.conflicts(file)) {
                 Some(format!("layer/{name}"))
-            } else if blocked.conflicts(file) || exists(&self.on_disk(file))? {
+            } else if other_kind || exists(&self.on_disk(file))? {
                 Some("untracked file".to_owned())
             } else {
                 None
             };
-            result.push(HiddenFile { path: file.clone(), by, only_staged: only_staged.is_some_and(|files| files.contains(file)) });
+            result.push(HiddenFile { path: file.clone(), by, only_staged: only_staged.is_some_and(|files| files.contains(file)), other_kind });
         }
         Ok(result)
     }
@@ -3273,6 +3397,17 @@ mod tests {
         let (user, found) = split_exclude(&[&text[..], b"after"].concat()).unwrap();
         assert_eq!((user, found), (b"*.\xe7\r\n/mine\nafter".to_vec(), rules));
         assert!(split_exclude(b"/mine\n# >>> gitlayer\n/a\n").is_err());
+    }
+
+    #[test]
+    fn a_commit_takes_files_from_disk_with_all_or_with_paths() {
+        let read = |line: &str| commits_from_disk(&line.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        for line in ["-a", "-am x", "-qam x", "--all -m x", "-m x a.md", "-m x -- a.md"] {
+            assert!(read(line), "{line}");
+        }
+        for line in ["-m a", "-ma", "-qm a", "--amend", "-Sa", "--no-edit"] {
+            assert!(!read(line), "{line}");
+        }
     }
 
     #[test]
