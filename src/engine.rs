@@ -1688,6 +1688,7 @@ impl GitLayer {
         }
         // A merge does not change `HEAD`, and with another way of storing the branches nothing does.
         let tracked = PathSet::new(&read_tracked(&self.repo)?);
+        let wanted: BTreeSet<&String> = wanted.into_iter().collect();
         let taken: Vec<String> = wanted.into_iter().filter(|file| tracked.conflicts(file) && !self.main.conflicts(file)).cloned().collect();
         if taken.is_empty() { Ok(()) } else { fail(format!("The project has just received files that are also the layer's: {}. {next}", preview(&taken))) }
     }
