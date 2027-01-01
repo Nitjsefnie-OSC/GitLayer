@@ -26,7 +26,6 @@ It can also happen to files that are not the layer's:
 - **In another worktree of the same repository.** The ignore rules are shared by all of them. A file of yours with a path that a layer has here is ignored there too, and Git does not warn before replacing it or deleting that worktree, even with every layer off there. `git layer status`, `add` and `off` name these files.
 - **What a `.gitignore` of the layer ignores.** While the layer is on, its rules count for the whole project: a new file of yours that matches one is not in `git status`, and Git replaces it without asking. When the layer is off, `git add .` takes what only those rules kept out. A `!` rule in it does the opposite: while the layer is on, `git add .` takes a file that the project ignores and that rule matches, such as `secrets.json`.
 - **What a `.gitattributes` of the layer matches.** While the layer is on, it also counts for the files of the project: with `*.bin filter=lfs`, Git commits them to the main branch as Git LFS pointers, and with `*.txt text` it changes their line endings.
-- **What you put in a folder that has the place of a layer file**, when the name of that file has a dot, such as `conf.d`: Git ignores the folder too.
 - **An ignored file inside a folder of the layer**, such as `conf/mine.local`, when you switch to a branch where `conf` is a file. Git does it with any folder where everything is ignored.
 
 ## Good to know

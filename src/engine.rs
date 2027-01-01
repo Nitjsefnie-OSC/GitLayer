@@ -517,16 +517,11 @@ fn quote(path: &str) -> String {
 }
 
 /// The rules of one file. To Git, the rule of a file also ignores a folder with that name, and what the user puts in it. The
-/// second rule takes that back, for the names that somebody would give to a folder. `file` is false for a submodule, which is
-/// a folder of the layer.
+/// second rule takes that back. `file` is false for a submodule, which is a folder of the layer.
 fn rules_of(path: &str, file: bool) -> Vec<String> {
     let rule = rule(path);
-    let folder = (file && like_a_folder(path)).then(|| format!("!{rule}/"));
+    let folder = file.then(|| format!("!{rule}/"));
     std::iter::once(rule).chain(folder).collect()
-}
-
-fn like_a_folder(path: &str) -> bool {
-    !path.rsplit('/').next().unwrap_or(path).contains('.')
 }
 
 /// A name as a literal rule of `info/exclude`.
@@ -1369,14 +1364,13 @@ impl GitLayer {
             // Not those of staged deletions: a file that appears there is a new one of the user, and Git must show it.
             for path in &layer.files.visible {
                 let submodule = submodules
-                    || (like_a_folder(path)
-                        && if layer.here {
-                            exists(&join(&self.on_disk(path), ".git"))?
-                        } else {
-                            // The folder where the layer is on is the one that knows.
-                            let rule = rule(path);
-                            written.contains(&rule) && !written.contains(&format!("!{rule}/"))
-                        });
+                    || if layer.here {
+                        exists(&join(&self.on_disk(path), ".git"))?
+                    } else {
+                        // The folder where the layer is on is the one that knows.
+                        let rule = rule(path);
+                        written.contains(&rule) && !written.contains(&format!("!{rule}/"))
+                    };
                 rules.extend(rules_of(path, !submodule).into_iter().filter(|rule| !unfinished || written.contains(rule)));
             }
         }
@@ -1432,7 +1426,7 @@ impl GitLayer {
                 };
             }
             rules.extend(coming.iter().cloned());
-            count = rules.len();
+            count = rules.iter().filter(|rule| !rule.starts_with('!')).count();
             let next = join_exclude(user, &rules);
             if old != next {
                 files::create_folder(&join(&self.repo.common_dir, "info"))?;
@@ -3661,7 +3655,7 @@ mod tests {
     fn a_rule_does_not_cover_a_folder_with_the_name_of_a_file() {
         assert_eq!(rules_of("tools", true), ["/tools", "!/tools/"]);
         assert_eq!(rules_of("a.d/tools", true), ["/a.d/tools", "!/a.d/tools/"]);
-        assert_eq!(rules_of("a.d/.env", true), ["/a.d/.env"]);
+        assert_eq!(rules_of("a.d/.env", true), ["/a.d/.env", "!/a.d/.env/"]);
         assert_eq!(rules_of("vendor", false), ["/vendor"]);
         let rules = ["/b", "!/b/", "/a.md"].map(str::to_owned).into();
         assert_eq!(join_exclude(Vec::new(), &rules), b"# >>> gitlayer\n/a.md\n/b\n!/b/\n# <<< gitlayer\n");
