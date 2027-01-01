@@ -2529,6 +2529,9 @@ impl GitLayer {
     pub fn add(&mut self, given: Option<&str>, paths: &[String], force: bool) -> Result<AddResult> {
         let at = self.require_active(&layer_name(given)?, false)?;
         self.require_current(at)?;
+        if force && paths.is_empty() {
+            return fail(format!("Name what to include: git layer add -f {} <file>", self.layers[at].name));
+        }
         let here = [".".to_owned()];
         let wanted = if paths.is_empty() { &here[..] } else { paths };
         let mut scopes = Vec::new();
@@ -2613,10 +2616,33 @@ impl GitLayer {
                 return fail(format!("'{folder}' is a link to another folder. The files inside are not in this project, and the layer cannot have them."));
             }
         }
-        self.same_project("Nothing was staged; run this again.")?;
         let hidden: HashSet<&String> = layer.files.hidden.iter().collect();
         let shown: Vec<String> = free.iter().filter(|file| hidden.contains(file)).cloned().collect();
-        self.show(at, &shown)?;
+        // Git reads the files between the two looks at the project. If it changed there, they can be the ones of another branch.
+        let next = "Nothing was staged; run this again.";
+        self.same_project(next)?;
+        let (index, copy) = (self.state_file(at, "index"), self.index_copy(at));
+        files::duplicate(&index, &copy)?;
+        let staged = self.stage(at, &selected, &shown, &replaced);
+        let same = if staged.is_ok() { self.same_project(next) } else { Ok(()) };
+        if same.is_err() {
+            files::take_place(&copy, &index)?;
+        }
+        files::remove(&copy)?;
+        staged.and(same)?;
+        let layer = &self.layers[at];
+        let (staged, files) = both(|| self.repo.git(["diff-index", "--cached", "--quiet", "HEAD"]).layer(layer).attempt(), || read_files(&self.repo, layer));
+        self.layers[at].files = files?;
+        self.sync_exclude()?;
+        if !staged?.ok() {
+            self.reserve(at, true)?;
+        }
+        Ok(AddResult { updated: own.len(), added: free.len(), skipped, empty })
+    }
+
+    /// Takes these files from disk to the index. `shown` were hidden, and a folder is in the place of the `replaced` ones.
+    fn stage(&mut self, at: usize, selected: &[String], shown: &[String], replaced: &[String]) -> Result<()> {
+        self.show(at, shown)?;
         // Many files go into one packfile instead of one loose object each.
         let config: &[&str] = if selected.len() > 100 { &["core.bigFileThreshold=1"] } else { &[] };
         let named: Vec<String> = selected.iter().filter(|file| !replaced.contains(file)).cloned().collect();
@@ -2628,16 +2654,9 @@ impl GitLayer {
                 .run()?;
         }
         if !replaced.is_empty() {
-            self.repo.git(["update-index", "--force-remove", "-z", "--stdin"]).layer(&self.layers[at]).input(joined(&replaced)).run()?;
+            self.repo.git(["update-index", "--force-remove", "-z", "--stdin"]).layer(&self.layers[at]).input(joined(replaced)).run()?;
         }
-        let layer = &self.layers[at];
-        let (staged, files) = both(|| self.repo.git(["diff-index", "--cached", "--quiet", "HEAD"]).layer(layer).attempt(), || read_files(&self.repo, layer));
-        self.layers[at].files = files?;
-        self.sync_exclude()?;
-        if !staged?.ok() {
-            self.reserve(at, true)?;
-        }
-        Ok(AddResult { updated: own.len(), added: free.len(), skipped, empty })
+        Ok(())
     }
 
     /// The file on disk of such a conflict is the branch's, and the layer must not take it.
@@ -2764,6 +2783,9 @@ impl GitLayer {
         mark_reserved(&self.layers[at], true)?;
         self.repo.git(["update-ref", "--no-deref", "HEAD", &head]).layer(&self.layers[at]).run()?;
         files::remove(&base)?;
+        if head != self.layers[at].head {
+            self.warn_of_mixed(at, &head)?;
+        }
         (self.layers[at].head, self.layers[at].attached) = (head, false);
         self.tips.insert(name, tip?.line());
         self.refresh(at)?;
@@ -2771,6 +2793,31 @@ impl GitLayer {
             return fail(unresolved(&self.layers[at]));
         }
         Ok(code)
+    }
+
+    /// `git commit -a` reads the files from disk, and a switch of the project at that moment puts there the ones of another
+    /// branch. The commit is made, and this says how to correct it.
+    fn warn_of_mixed(&self, at: usize, head: &str) -> Result<()> {
+        if self.same_project("").is_ok() {
+            return Ok(());
+        }
+        let ActiveLayer { name, head: old, .. } = &self.layers[at];
+        let (made, theirs) = both(
+            || self.repo.git(["diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", "--diff-filter=AM", "-z", old, head]).run(),
+            || self.repo.git(["ls-tree", "-r", "-z", "HEAD"]).attempt(),
+        );
+        // <mode> blob <content>\t<path>
+        let theirs: HashSet<String> = theirs?.list().iter().filter_map(|entry| Some(entry.splitn(3, ' ').nth(2)?.to_owned())).collect();
+        let same = |change: &str, file: &str| change.split(' ').nth(3).is_some_and(|content| theirs.contains(&format!("{content}\t{file}")));
+        let mixed: Vec<String> = made?.list().as_chunks::<2>().0.iter().filter(|[change, file]| same(change, file)).map(|[_, file]| file.clone()).collect();
+        if !mixed.is_empty() {
+            warn(&format!(
+                "The project went to another branch during this commit, and the commit has the files of that branch: {}.\n  To put back what the layer had: git layer restore {name} --staged --source={old} {}\n  Then: git layer commit {name}",
+                preview(&mixed),
+                literal_list(&mixed)
+            ));
+        }
+        Ok(())
     }
 
     /// What the project has only on disk in the files of the last entry of `git stash`. A hook that runs `git stash pop`, when
