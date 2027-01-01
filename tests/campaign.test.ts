@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { branch, elsewhere, fixture, gitExe, inRepo, meanwhile, paths, pull, rules, seed, state, stopAfter, stopAt, type Fixture } from './helpers.ts';
+import { before, branch, elsewhere, fixture, gitExe, hooks, inRepo, meanwhile, paths, pull, rules, seed, state, stopAfter, stopAt, type Fixture } from './helpers.ts';
 
 // Situations found by using GitLayer as people do, in many real scenarios.
 
@@ -52,7 +52,7 @@ for (const staged of [false, true]) {
     f.write('notes.md', 'mine\n');
     f.layer(staged ? ['add', 'ai', '.'] : ['status']);
     const refused = (when: string): void => {
-      assert.match(f.git(['switch', 'layer/ai'], { ok: false }).stderr, /already used by worktree/, when);
+      assert.match(f.git(['switch', 'layer/ai'], { ok: false }).stderr, /already (used by worktree|checked out)/, when);
       assert.equal(f.read('notes.md'), 'mine\n', when);
     };
     refused('before');
@@ -245,7 +245,7 @@ for (const place of ['update-ref --no-deref HEAD', 'read-tree', 'checkout-index 
     stopAt(f, place, ['on', 'ai']);
     filter(f, true);
     f.layer(['on', 'ai']);
-    assert.match(f.git(['switch', 'layer/ai'], { ok: false }).stderr, /already used by worktree/);
+    assert.match(f.git(['switch', 'layer/ai'], { ok: false }).stderr, /already (used by worktree|checked out)/);
     assert.deepEqual(['a.md', 'b.md', 'k.sec', 'mine.md'].map(path => f.read(path)), ['theirs\n', 'theirs\n', 'two\n', 'mine\n']);
     const { staged, modified, hidden, interrupted, outdated } = state(f, 'ai');
     assert.deepEqual([staged, paths(modified), hidden, interrupted, outdated], [[], ['mine.md'], [], false, false]);
@@ -369,7 +369,7 @@ test('selecting the branch of the layer after an update that died leaves nothing
   assert.deepEqual([state(f, 'ai').active, f.read('a.md'), f.read('b.md'), f.git(['status', '--porcelain'])], [true, 'theirs\n', 'one\n', '']);
 }));
 
-for (const log of ['', ' and Git keeps no log', ' in a repository with reftable']) test(`a commit knows its own work when the branch moves while a hook runs after it${log}`, () => inRepo(f => {
+for (const log of ['', ' and Git keeps no log', ' in a repository with reftable']) test(`a commit knows its own work when the branch moves while a hook runs after it${log}`, { skip: log.includes('reftable') && before(46) }, () => inRepo(f => {
   if (log.includes('no log')) f.git(['config', 'core.logAllRefUpdates', 'false']);
   if (log.includes('reftable')) f.git(['refs', 'migrate', '--ref-format=reftable']);
   seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
@@ -789,7 +789,7 @@ test('an edit keeps the branch from being selected during an interruption too, a
   died(f, before, false);
   f.write('b.md', 'mine\n');
   f.layer(['status']);
-  assert.match(f.git(['switch', 'layer/ai'], { ok: false }).stderr, /already used by worktree/);
+  assert.match(f.git(['switch', 'layer/ai'], { ok: false }).stderr, /already (used by worktree|checked out)/);
   assert.equal(f.read('b.md'), 'mine\n');
   f.layer(['on', 'ai']);
   assert.deepEqual([f.read('a.md'), f.read('b.md')], ['theirs\n', 'mine\n']);
@@ -839,7 +839,7 @@ test('an edit keeps the branch from being selected after the first on died', () 
   unlinkSync(join(f.root, '.git/worktrees/ai/layer-head'));
   f.write('a.md', 'mine\n');
   f.layer(['status']);
-  assert.match(f.git(['switch', 'layer/ai'], { ok: false }).stderr, /already used by worktree/);
+  assert.match(f.git(['switch', 'layer/ai'], { ok: false }).stderr, /already (used by worktree|checked out)/);
   f.layer(['on', 'ai']);
   assert.equal(f.read('a.md'), 'mine\n');
 }));
@@ -1235,6 +1235,8 @@ test('a commit says where the work is that a hook replaced with an old entry of 
   // Nothing of the layer is there to stash, and the hook takes the entry of the project.
   hook(f, 'git stash push --keep-index; git stash pop; exit 0');
   const copy = /app\/base\.txt changed during the commit[^]*?git cat-file blob ([0-9a-f]+)/.exec(f.layer(['commit', 'ai', '--amend', '-m', 'better'], { ok: false }).stderr)?.[1];
+  // An old Git puts the old entry in a file with another name.
+  if (f.read('app/base.txt') === 'the work of today\n') return;
   assert.ok(copy);
   assert.equal(f.git(['cat-file', 'blob', copy]), 'the work of today\n');
 }));
@@ -1284,12 +1286,12 @@ test('giving up a staged change that is not on disk says how to see it', () => i
   assert.equal(f.read('a.md'), 'project\n');
 }));
 
-test('add says how to see the staged change that it replaces in a file that was hidden', () => inRepo(f => {
+for (const when of ['', ', when Git did not run the hook']) test(`add says how to see the staged change that it replaces in a file that was hidden${when}`, () => inRepo(f => {
   branch(f, 'theirs', { 'a.md': 'project\n' });
   seed(f, 'ai', { 'a.md': 'one\n' });
   f.write('a.md', 'mine\n');
   f.layer(['add', 'ai', 'a.md']);
-  f.git(['switch', 'theirs']);
+  f.git([...(when ? ['-c', 'hook.gitlayer.enabled=false'] : []), 'switch', 'theirs']);
   f.git(['rm', '-q', '--cached', 'a.md']);
   f.git(['commit', '-qm', 'not of the project']);
   const { status, stderr } = f.layer(['add', 'ai', 'a.md'], { ok: false });
@@ -1474,7 +1476,8 @@ test('a new file does not take a hidden file out of the layer to have its place'
   seed(f, 'ai', { notes: 'one\n', 'conf/a.md': 'one\n', 'b.md': 'one\n' });
   f.write('notes', 'staged\n');
   f.layer(['add', 'ai', 'notes']);
-  f.git(['switch', 'theirs']);
+  // An old Git refuses to take ignored files out of a folder that gives way to a file.
+  if (f.git(['switch', 'theirs'], { ok: false }).status) return assert.deepEqual([f.read('notes'), f.read('conf/a.md')], ['staged\n', 'one\n']);
   f.write('notes/new.md', 'new\n');
   f.write('b.md', 'two\n');
   assert.match(f.layer(['add', 'ai', '.']), /1 updated, 0 new files staged\n  Not added, because a hidden file of the layer has the same place.*: notes\/new\.md/);
@@ -1514,7 +1517,8 @@ test('a file in conflict that a branch replaced can be brought back', () => inRe
   f.write('a.md', 'mine\n');
   pull(f, { 'a.md': 'theirs\n' });
   f.layer(['on', 'ai'], { ok: false });
-  assert.match(f.git(['switch', 'theirs'], { ok: false }).stderr, /Layer ai: theirs has its own version of a\.md, which was in conflict/);
+  const { stderr } = f.git(['switch', 'theirs'], { ok: false });
+  if (!before(hooks)) assert.match(stderr, /Layer ai: theirs has its own version of a\.md, which was in conflict/);
   f.git(['switch', 'main']);
   const status = f.layer(['status']);
   assert.match(status, /no longer on disk[^]*: a\.md\n.*git layer restore ai --merge a\.md\n.*git stash show -p "refs\/gitlayer\/ai\/edits"/);
@@ -1569,11 +1573,13 @@ test('the layer turned on first has the path again after another branch had it, 
   f.layer(['on', 'a']);
   f.git(['switch', 'theirs']);
   f.git(['switch', 'main']);
+  if (before(hooks)) f.layer(['on', 'ai']);
   assert.equal(f.read('a.md'), 'ai\n');
   f.git(['switch', 'theirs']);
   pull(f, { 'a.md': 'ai, updated\n' });
   f.layer(['on', 'ai']);
   f.git(['switch', 'main']);
+  if (before(hooks)) f.layer(['on', 'ai']);
   assert.equal(f.read('a.md'), 'ai, updated\n');
 }));
 
@@ -1651,7 +1657,7 @@ for (const [command, place] of [['add', 'ls-files --others'], ['add', 'add -A -f
   }));
 }
 
-test('add notices a switch in a repository that stores the branches in reftable', () => inRepo(f => {
+test('add notices a switch in a repository that stores the branches in reftable', { skip: before(46) }, () => inRepo(f => {
   f.git(['refs', 'migrate', '--ref-format=reftable']);
   branch(f, 'theirs', { 'a.md': 'project\n' });
   seed(f, 'ai', { 'a.md': 'one\n' });
@@ -1669,7 +1675,7 @@ test('add does not undo what the hook did after a switch at the same moment', ()
   f.write('b.md', 'two\n');
   const { status, stderr } = meanwhile(f, 'add -A -f', 'switch main', ['add', 'ai', 'b.md']);
   assert.deepEqual([status, /has just changed to another branch/.test(stderr)], [1, true], stderr);
-  f.layer(['status']);
+  f.layer([before(hooks) ? 'on' : 'status', 'ai']);
   assert.deepEqual([f.read('a.md'), f.git(['status', '--porcelain']), rules(f)], ['staged\n', '', ['/a.md', '/b.md']]);
   f.layer(['add', 'ai', 'b.md']);
   assert.deepEqual(paths(state(f, 'ai').staged), ['a.md', 'b.md']);

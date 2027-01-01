@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { inRepo, seed, state, type Fixture } from './helpers.ts';
+import { before, hooks, inRepo, seed, state, type Fixture } from './helpers.ts';
 
 /** A branch from before the file moved to the layer. */
 function old(f: Fixture, files: Record<string, string>): void {
@@ -13,7 +13,7 @@ function old(f: Fixture, files: Record<string, string>): void {
   f.git(['switch', 'main']);
 }
 
-test('a branch switch says which files gave way, and they come back when leaving', () => inRepo(f => {
+test('a branch switch says which files gave way, and they come back when leaving', { skip: before(hooks) }, () => inRepo(f => {
   old(f, { 'AGENTS.md': 'old\n' });
   const config = readFileSync(join(f.root, '.git/config'), 'utf8');
   seed(f, 'ai', { 'AGENTS.md': 'layer\n', 'other.md': 'o\n' });
@@ -37,7 +37,7 @@ test('a branch switch says which files gave way, and they come back when leaving
   assert.equal(readFileSync(join(f.root, '.git/config'), 'utf8'), config, 'the hook goes away with the last layer');
 }));
 
-test('selecting the layer\'s branch is reported, and removes the hook', () => inRepo(f => {
+test('selecting the layer\'s branch is reported, and removes the hook', { skip: before(hooks) }, () => inRepo(f => {
   const config = readFileSync(join(f.root, '.git/config'), 'utf8');
   seed(f, 'ai', { 'a.md': '1\n' });
   assert.match(readFileSync(join(f.root, '.git/config'), 'utf8'), /\[hook "gitlayer"\]/);

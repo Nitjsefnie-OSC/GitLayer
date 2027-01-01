@@ -10,6 +10,11 @@ export const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..'
 /** The folder of the program under test. */
 export const program = join(projectRoot, existsSync(join(projectRoot, 'bin')) ? 'bin' : 'target/release');
 export const gitExe = process.env.GIT_LAYER_GIT || (process.platform === 'win32' ? 'C:/Program Files/Git/cmd/git.exe' : 'git');
+const [, major, minor] = /(\d+)\.(\d+)/.exec(spawnSync(gitExe, ['version'], { encoding: 'utf8', windowsHide: true }).stdout) ?? [];
+/** For `skip`: the Git under test is older than 2.<minor>, which has something that the test uses. */
+export const before = (wanted: number): string | false => Number(major) === 2 && Number(minor) < wanted && `needs Git 2.${wanted}`;
+/** The first Git that reads hooks from its configuration. Without it, GitLayer only knows of a switch in its next command. */
+export const hooks = 54;
 
 /** The answer of `git layer status --json`. */
 export interface GitLayerStatus { layers: LayerStatus[] }
@@ -173,7 +178,7 @@ export function elsewhere(f: Fixture, name: string, files: Record<string, string
   const tree = join(dirname(f.root), `other-${name}`);
   f.git(['worktree', 'add', tree, `layer/${name}`]);
   for (const [path, text] of Object.entries(files)) writeFileSync(join(tree, path), text);
-  f.git(['add', '.'], { cwd: tree });
+  f.git(['add', '--sparse', '.'], { cwd: tree });
   f.git(['commit', '-m', 'from elsewhere'], { cwd: tree });
   f.git(['worktree', 'remove', tree]);
 }

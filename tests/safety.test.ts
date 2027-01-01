@@ -215,6 +215,8 @@ test('a folder of the user is not taken for a submodule of the layer', () => inR
 }));
 
 test('a commit without a hidden file does not take it out of the layer', () => inRepo(f => {
+  // An old Git has `-p` in a script, and the small Git of some programs comes without it.
+  f.git(['config', 'add.interactive.useBuiltin', 'true']);
   branch(f, 'other', { 'notes.md': 'other\n' });
   seed(f, 'ai', { 'a.md': 'a\n' });
   f.write('notes.md', 'layer\n');
