@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 export const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 /** The folder of the program under test. */
-export const program = join(projectRoot, existsSync(join(projectRoot, 'bin')) ? 'bin' : 'target/release');
+export const program = join(projectRoot, 'target/release');
 export const gitExe = process.env.GIT_LAYER_GIT || (process.platform === 'win32' ? 'C:/Program Files/Git/cmd/git.exe' : 'git');
 const [, major, minor] = /(\d+)\.(\d+)/.exec(spawnSync(gitExe, ['version'], { encoding: 'utf8', windowsHide: true }).stdout) ?? [];
 /** For `skip`: the Git under test is older than 2.<minor>, which has something that the test uses. */
