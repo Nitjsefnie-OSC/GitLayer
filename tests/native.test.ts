@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { inRepo, paths, seed, snapshot, state, unchangedMain, type Fixture, type GitLayerStatus, type LayerStatus } from './helpers.ts';
@@ -277,6 +277,40 @@ test('moving the repository folder does not break an active layer', () => inRepo
   f.layer(['off', 'ai'], { cwd: moved });
   assert.equal(existsSync(join(moved, 'a.md')), false);
   renameSync(moved, f.root);
+}));
+
+test('a copied project and the original keep their own layers and worktrees', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': '1\n' });
+  const [copy, side] = [sibling(f, 'copy'), sibling(f, 'side')];
+  f.git(['worktree', 'add', '-q', '-b', 'side', side]);
+  cpSync(f.root, copy, { recursive: true });
+  f.write('a.md', 'edited in the original\n');
+  for (let times = 0; times < 2; times++) {
+    assert.match(statusAt(f, copy), /ai: active; 0 staged, 0 modified/);
+    assert.match(statusAt(f, f.root), /ai: active; 0 staged, 1 modified/);
+  }
+  const git = (cwd: string): string => f.git(['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd }).trim();
+  assert.equal(git(side), git(f.root), 'the worktree still belongs to the original');
+  assert.deepEqual([f.root, copy].map(cwd => git(join(cwd, '.git/layers/ai'))), [f.root, copy].map(git));
+  writeFileSync(join(copy, 'a.md'), 'committed in the copy\n');
+  f.layer(['commit', 'ai', '-am', 'copy'], { cwd: copy });
+  assert.equal(f.git(['show', 'layer/ai:a.md']), '1\n');
+  f.layer(['off', 'ai'], { cwd: copy });
+  assert.deepEqual([existsSync(join(copy, 'a.md')), f.read('a.md')], [false, 'edited in the original\n']);
+  f.layer(['commit', 'ai', '-am', 'original']);
+  f.layer(['off', 'ai']);
+}));
+
+test('a project that took the place of a renamed one does not get its layers', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'old\n' });
+  const renamed = sibling(f, 'renamed');
+  renameSync(f.root, renamed);
+  cpSync(renamed, f.root, { recursive: true });
+  f.write('a.md', 'new\n');
+  f.layer(['commit', 'ai', '-am', 'new']);
+  assert.match(statusAt(f, renamed), /ai: active; 0 staged, 0 modified/);
+  assert.match(statusAt(f, f.root), /ai: active; 0 staged, 0 modified/);
+  assert.deepEqual([f.read('a.md'), f.git(['show', 'layer/ai:a.md'], { cwd: renamed })], ['new\n', 'old\n']);
 }));
 
 test('a project opened through a link, or by another name, works the same', () => inRepo(f => {
