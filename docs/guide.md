@@ -86,7 +86,7 @@ That branch does not have the project's `.gitignore`. What it kept out, such as 
 
 ## Several worktrees
 
-The same layer can be on in more than one worktree. After a commit in one, `git layer status` in the others says that the branch moved, and `git layer on ai` updates them.
+The same layer can be on in more than one worktree. After a commit in one, `git layer status` in the others says that the layer is not at the last commit of its branch, and `git layer on ai` updates them.
 
 **Turn layers off before deleting a worktree.** Git deletes their edits with the folder, without a warning. What was staged with `git layer add` is kept in a commit, and the next `git layer` command says which one. In the middle of a conflict, it also says where the copy of your edits from before the update is.
 

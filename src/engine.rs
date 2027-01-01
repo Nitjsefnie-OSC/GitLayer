@@ -118,7 +118,7 @@ pub struct LayerStatus {
     pub selected: bool,
     /// Exists only on the listed remotes; `on` creates the local branch.
     pub remotes: Vec<String>,
-    /// The branch moved after the layer was activated (fetch, another folder).
+    /// The branch moved after the layer was activated (fetch, another folder), or somebody committed in the folder of its context.
     pub outdated: bool,
     /// An on/off was interrupted; running on or off again finishes it.
     pub interrupted: bool,
@@ -132,6 +132,9 @@ pub struct LayerStatus {
     /// An update and the user's edits changed the same place; the file holds both versions.
     pub conflicts: Vec<Conflict>,
     pub hidden: Vec<HiddenFile>,
+    /// What somebody left in the folder of the context, which `off` deletes, and that folder.
+    pub inside: Vec<String>,
+    pub folder: String,
 }
 
 pub struct ActiveLayer {
@@ -1233,6 +1236,7 @@ impl GitLayer {
                 if !self.repo.read_only {
                     let worktree = WORKTREE.get().map_or("", String::as_str);
                     self.keep_staged(&name, self.layers[at].admin.clone(), worktree, &format!("{branch} was selected"))?;
+                    self.warn_of_left(&name, &self.layers[at].head)?;
                 }
                 self.forget(at)?;
                 self.reports.push(SwitchReport { name, branch: self.branch.clone(), selected: true, hidden: vec![], unfinished: vec![], back: vec![] });
@@ -1558,10 +1562,12 @@ impl GitLayer {
 
     /// With known pending changes, Git itself refuses `git switch layer/<name>`. Without them, the branch can be selected as usual.
     fn reserve(&mut self, at: usize, pending: bool) -> Result<()> {
-        let layer = &self.layers[at];
         if self.repo.read_only {
             return Ok(());
         }
+        // `git switch layer/<name>` ends the context, and its folder goes away with it.
+        let pending = pending || !self.work_inside(at)?.is_empty();
+        let layer = &self.layers[at];
         if layer.attached {
             // HEAD already reserves it. After a commit that died, nothing else would release it.
             if !pending && !is_committing(layer)? {
@@ -1662,7 +1668,9 @@ impl GitLayer {
                 // other hidden files stay so: a file of the user equal to one of them would leave with it.
                 let staged: Vec<String> = self.staged_hidden(at)?.into_keys().collect();
                 self.retry(at, &staged)?;
+                let old = self.layers[at].head.clone();
                 copy = self.update(at)?;
+                self.warn_of_left(&name, &old)?;
             }
             let at = self.require_active(&name, true)?;
             if !activating {
@@ -2150,6 +2158,7 @@ impl GitLayer {
             return fail(message);
         }
         self.refuse_unwritable(at, &tip)?;
+        self.refuse_work_inside(at, "on")?;
         let changes = self.changes(at)?;
         let obstacles = self.obstacles(&changes)?;
         let only_seem = changes.staged.is_empty() && self.all_as_written(at, &changes.modified)?;
@@ -2756,6 +2765,8 @@ impl GitLayer {
             self.begin(at, "")?;
             self.give_way(at)?;
         }
+        self.refuse_work_inside(at, "off")?;
+        let old = self.layers[at].head.clone();
         let mut changes = self.changes(at)?;
         // The commit where a submodule is stays with it.
         let mut modules = Vec::new();
@@ -2777,7 +2788,8 @@ impl GitLayer {
                 ));
             }
             self.hide(at, &modules)?;
-            return self.take_out(at, "off");
+            self.take_out(at, "off")?;
+            return self.warn_of_left(&name, &old);
         }
         let pending = changes.paths();
         if !pending.is_empty() {
@@ -2802,7 +2814,70 @@ impl GitLayer {
             ));
         }
         self.hide(at, &modules)?;
-        self.take_out(at, "off")
+        self.take_out(at, "off")?;
+        self.warn_of_left(&name, &old)
+    }
+
+    /// The commits of the layer that are in no branch any more, as `git switch` says when it leaves a detached commit: the branch
+    /// went to another history, or somebody committed in the folder of the context. `old`: where the layer was.
+    fn warn_of_left(&self, name: &str, old: &str) -> Result<()> {
+        if self.tips.get(name).is_some_and(|tip| tip == old) {
+            return Ok(());
+        }
+        let left = self.repo.git(["log", "--format=%h %s", old, "--not", "--branches", "--remotes", "--tags", "--"]).attempt()?;
+        let left = left.text();
+        let Some(last) = left.lines().next() else { return Ok(()) };
+        let (count, hash) = (left.lines().count(), last.split(' ').next().unwrap_or_default());
+        let (what, them) = if count == 1 {
+            ("1 commit that is in no branch".to_owned(), "it")
+        } else {
+            (format!("{count} commits that are in no branch, the last one"), "them")
+        };
+        warn(&format!("Layer {name} left behind {what}: {last}\n  To keep {them} in a new branch: git branch <new-name> {hash}"));
+        Ok(())
+    }
+
+    /// The files in the folder of the context that are in no commit of the layer. That folder is only for Git, but
+    /// `git worktree list` shows it, and after `git restore .` it looks like the layer. What Git ignores does not count, as in
+    /// `git worktree remove`.
+    fn work_inside(&mut self, at: usize) -> Result<Vec<String>> {
+        let stub = self.layers[at].stub.clone();
+        if self.repo.read_only || !files::has_more(&stub, ".git")? || self.refuse_busy(at).is_err() || !exists(&self.state_file(at, "index"))? {
+            return Ok(Vec::new());
+        }
+        let folder = format!("--work-tree={stub}");
+        let changed = self.on_a_copy(at, false, |core| {
+            let layer = &core.layers[at];
+            core.repo.git(["read-tree", "HEAD"]).layer(layer).run()?;
+            core.repo.git([folder.as_str(), "add", "--ignore-removal", "."]).layer(layer).run()?;
+            core.repo.git(["diff-index", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z", "HEAD"]).layer(layer).run()
+        })?;
+        let changed = changed.list();
+        if changed.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Files that were brought there before the last commits are older, and not edits.
+        let commits: String = moves_of(&self.repo, &self.layers[at])?.iter().map(|(commit, _)| format!("{commit}\n")).collect();
+        let ask = ["rev-list", "--objects", "--no-walk", "--ignore-missing", "--stdin"];
+        let known = self.repo.git(ask).layer(&self.layers[at]).input(format!("HEAD\n{commits}")).run()?;
+        let known = known.text();
+        let known: HashSet<&str> = known.lines().filter_map(|line| line.split(' ').next()).collect();
+        // :<mode> <mode> <content> <content> <status>, and then the path.
+        let new = |change: &str| !change.split(' ').nth(3).is_some_and(|content| known.contains(content));
+        Ok(changed.as_chunks::<2>().0.iter().filter(|[change, _]| new(change)).map(|[_, file]| file.clone()).collect())
+    }
+
+    fn refuse_work_inside(&mut self, at: usize, command: &str) -> Result<()> {
+        let work = self.work_inside(at)?;
+        if work.is_empty() {
+            return Ok(());
+        }
+        self.reserve(at, true)?;
+        let ActiveLayer { name, stub, .. } = &self.layers[at];
+        fail(format!(
+            "The folder {stub} has files of yours that are in no commit: {}. It is only for Git, and git layer {command} would delete it. Nothing was changed. Move them to another place, or delete them, and run git layer {command} {name} again.",
+            preview(&work)
+        ))
     }
 
     /// Removes the layer's files and its context. `again` is the command that finishes the job if this one fails.
@@ -3537,6 +3612,8 @@ impl GitLayer {
                 status.modified = modified.into_iter().filter(|item| !hidden.contains(&item.path)).collect();
                 status.conflicts = self.conflicts(at);
                 status.hidden = self.explain_hidden(at, only_staged.as_ref())?;
+                status.inside = self.work_inside(at)?;
+                status.folder.clone_from(&self.layers[at].stub);
             }
             result.push(status);
         }

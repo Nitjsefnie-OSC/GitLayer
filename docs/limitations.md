@@ -13,7 +13,7 @@ Before you publish, run `git layer off`, or use `files` in `package.json`, and c
 To regular Git, the files of a layer are ignored files, and **Git overwrites or deletes ignored files without asking**. It has no way to mark one as "ask first". What is committed to the layer is safe. What is staged with `git layer add` is safe too, and when a command replaces it with something that Git wrote, the message says how to see it. What is only on disk can be lost when:
 
 - **You switch to a branch that has the same path**, or that has a file where the layer has a folder. Run `git layer add` or commit first: what is staged comes back. A file in conflict does not come back by itself: `git layer status` gives the command, and what you had already solved is lost.
-- **You run `git switch layer/<name>` right after an edit.** Run `git layer status` first, and Git refuses.
+- **You run `git switch layer/<name>` right after an edit.** Run `git layer status` first, and Git refuses. The same goes for what you do in the folder `.git/layers/<name>`.
 - **Another Git command brings the same path:** `merge` (also when you abort it), `pull`, `rebase`, `cherry-pick`, `revert`, `am`, `stash pop`, `reset --hard`, `checkout <commit> -- <file>` or `restore --source`. It is the same case as the branch switch, mostly without a message. What one of them leaves in the place of a layer file looks like an edit of the layer: see it with `git layer diff` before `git layer add`.
 - **You run `git clean -x` or `-X`, or `git stash -a`.** Commit first; `git layer restore <name> .` brings back what was committed. `git clean` without them does not touch layers, except files that a `!` rule in a `.gitignore` shows to Git: with `.claude/*` and `!.claude/settings.json`, that file is not protected.
 - **You delete a worktree where a layer is on**, with `git worktree remove` or a program that does it. Run `git layer off` first. The same goes for `git submodule deinit` with a layer inside the submodule.
@@ -38,7 +38,7 @@ It can also happen to files that are not the layer's:
 - `git layer add` and `commit` wait for a Git command that is writing in the project, and refuse after two seconds. An open `git commit -a` counts as one.
 - With a layer on, each switch to another commit also runs GitLayer, which makes it slower.
 - The hook needs Git 2.54, the first that reads hooks from its configuration. An older one, such as the one inside some programs, ignores it. Then hidden files only come back with `git layer on`, and after you visit `layer/<name>` the rules stay until the next `git layer` command: a new file of yours with one of those paths is not in `git status`, and Git replaces it without asking.
-- `git worktree list` shows the layers that are on.
+- `git worktree list` shows the layers that are on, each with a folder in `.git/layers`. Those folders are only for Git: do not work there. `git layer off` refuses while one has files of yours that are in no commit, except ignored ones, and a commit that you make there is not in the branch. When a layer leaves such a commit, the message gives its hash.
 - `git layer restore` refuses to write where there is a file or folder that is not the layer's, and options of `git restore` that it does not know.
 - An update stops when a hidden file has a staged change, or when something of yours is where one of the layer's files was. The message says how to continue.
 - With more than 1,000 layer files, `core.untrackedCache=true` is written to the repository's configuration and stays there.

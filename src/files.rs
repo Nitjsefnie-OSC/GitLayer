@@ -324,6 +324,17 @@ pub fn lock(path: &str) -> Result<Option<File>> {
     Ok(file.lock().is_ok().then_some(file))
 }
 
+/// Whether the folder has something besides this name.
+pub fn has_more(path: &str, name: &str) -> Result<bool> {
+    let Some(entries) = found(path, fs::read_dir(disk(path)))? else { return Ok(false) };
+    for entry in entries {
+        if done(path, entry)?.file_name() != name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Folders inside a folder, by name. Links are not included.
 pub fn subfolders(path: &str) -> Result<Vec<String>> {
     let Some(entries) = found(path, fs::read_dir(disk(path)))? else { return Ok(Vec::new()) };

@@ -73,7 +73,7 @@ fn describe(layer: &LayerStatus) -> String {
         }
     }
     if layer.outdated {
-        notes.push("the branch moved: run on again".to_owned());
+        notes.push("not at the last commit of its branch: run on again".to_owned());
     }
     if layer.interrupted {
         notes.push("interrupted: run on or off again".to_owned());
@@ -248,6 +248,10 @@ fn print_status(core: &GitLayer, layers: &[LayerStatus], details: bool) -> Resul
             say(&line);
         }
         print_overruled(&core.overruled_in(name)?);
+        if !layer.inside.is_empty() {
+            say(&format!("  Files of yours that are in no commit, in a folder that is only for Git: {}", engine::preview(&layer.inside)));
+            say(&format!("  git layer off {name} would delete that folder. Move them to another place, or delete them: {}", layer.folder));
+        }
         if !layer.conflicts.is_empty() {
             say(&explain_conflict(name, &layer.conflicts, &core.unmarked(name, &layer.conflicts)?));
         }
