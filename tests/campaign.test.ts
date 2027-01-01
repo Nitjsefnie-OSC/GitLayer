@@ -1963,3 +1963,38 @@ test('off names the lock file that a Git that died left behind', () => inRepo(f 
   unlinkSync(join(f.root, lock));
   f.layer(['off', 'ai']);
 }));
+
+test('a conflict that Git cannot mark says that the version of the user is not on disk', () => inRepo(f => {
+  const [theirs, source] = [/to use yours: git layer (.+)$/m, /To get your version later, .*: git layer (.+)$/m];
+  /** The command as the user would type it, without the quotes. */
+  const run = (found: RegExp, text: string): string => f.layer((found.exec(text)?.[1] ?? '').replaceAll('"', '').split(' '));
+  seed(f, 'ai', { 'logo.png': '\0one\n', 'old.png': '\0one\n', 'a.md': 'one\n' });
+  f.write('logo.png', '\0mine\n');
+  unlinkSync(join(f.root, 'old.png'));
+  pull(f, { 'logo.png': '\0theirs\n', 'old.png': '\0theirs\n' });
+  const updated = f.layer(['on', 'ai'], { ok: false }).stderr;
+  assert.equal(f.read('logo.png'), '\0theirs\n');
+  assert.match(updated, /Git could not mark both versions in logo\.png: on disk there is only the update's\n/);
+  // Who deleted the file has no version of it to bring back.
+  assert.doesNotMatch(updated, /--theirs .*old\.png/);
+  const status = f.layer(['status']);
+  assert.match(status, theirs);
+  run(theirs, status);
+  assert.equal(f.read('logo.png'), '\0mine\n');
+  assert.doesNotMatch(f.layer(['status']), theirs);
+  // The steps followed without reading: the other command still has it.
+  f.layer(['restore', 'ai', '--ours', 'logo.png']);
+  f.layer(['add', 'ai', 'logo.png', 'old.png']);
+  run(source, updated);
+  assert.equal(f.read('logo.png'), '\0mine\n');
+}));
+
+test('a conflict in text and in an image explains each one', () => inRepo(f => {
+  seed(f, 'ai', { 'logo.png': '\0one\n', 'a.md': 'one\n' });
+  f.write('logo.png', '\0mine\n');
+  f.write('a.md', 'mine\n');
+  pull(f, { 'logo.png': '\0theirs\n', 'a.md': 'theirs\n' });
+  const { stderr } = f.layer(['on', 'ai'], { ok: false });
+  assert.match(stderr, /1\. open each file in conflict.*\n +Git could not mark both versions in logo\.png: on disk/);
+  assert.match(f.read('a.md'), /<<<<<<<[^]*theirs[^]*mine/);
+}));
