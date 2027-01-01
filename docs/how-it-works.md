@@ -28,6 +28,7 @@ There is no state file. What GitLayer needs to remember is in places Git already
 | `hook.gitlayer` in the repository's configuration | Calls GitLayer after a branch switch. |
 | `layer-head`, `layer-busy`, `layer-writing`, `layer-rules`, `layer-index`, `layer-commit`, `layer-base`, `layer-ignore` in the context | Last branch position seen, and marks of an operation in progress. |
 | `refs/gitlayer/<name>/edits` | Your edits from before the last update that ended in a conflict. `git log -g` on it shows the older ones. In a linked worktree, `worktrees/<id>` comes before `edits`. |
+| `refs/gitlayer/<name>/worktrees/<id>/staged` | What was staged in the layer in a linked worktree that was deleted. |
 | `.git/layers/.lock` | Empty. Held for an instant while `info/exclude` is written, so that two commands do not undo each other. |
 
 `off` removes all of it, except the last two.

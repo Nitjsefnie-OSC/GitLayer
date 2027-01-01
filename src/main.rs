@@ -85,7 +85,7 @@ fn describe(layer: &LayerStatus) -> String {
 fn explain_conflict(name: &str, conflicts: &[Conflict]) -> String {
     let some = |wanted: &dyn Fn(&&Conflict) -> bool| list(conflicts.iter().filter(wanted).map(|item| &item.path));
     let (files, taken) = (some(&|item| !item.taken && !item.missing), some(&|item| item.taken));
-    let (deleted, kept) = (some(&|item| !item.taken && item.deleted), some(&|item| !item.taken && !item.deleted));
+    let (deleted, kept) = (some(&|item| !item.taken && !item.missing && item.deleted), some(&|item| !item.taken && !item.deleted));
     let mut lines = Vec::new();
     if !files.is_empty() {
         lines.push("  The layer was updated, and the update changed the same place as your edits. To finish:".to_owned());
@@ -96,10 +96,17 @@ fn explain_conflict(name: &str, conflicts: &[Conflict]) -> String {
         lines.push(format!("    2. git layer add {name} {files}"));
         lines.push(format!("    3. git layer commit {name} -m \"message\""));
     }
-    if conflicts.iter().any(|item| item.missing && !item.taken) {
-        let missing = || conflicts.iter().filter(|item| item.missing && !item.taken).map(|item| &item.path);
-        lines.push(format!("  In conflict, and no longer on disk, because of a branch with the same path or of git clean -x: {}", list(missing())));
-        lines.push(format!("  To bring them back, with both versions marked: git layer restore {name} --merge {}", literal_list(missing())));
+    let missing = |deleted: bool| conflicts.iter().filter(move |item| item.missing && !item.taken && item.deleted == deleted).map(|item| &item.path);
+    if missing(false).next().is_some() {
+        lines.push(format!("  In conflict, and no longer on disk, because of a branch with the same path or of git clean -x: {}", list(missing(false))));
+        lines.push(format!("  To bring them back, with both versions marked: git layer restore {name} --merge {}", literal_list(missing(false))));
+    }
+    if missing(true).next().is_some() {
+        lines.push(format!("  In conflict, because the update deleted them and you had edits, and no longer on disk: {}", list(missing(true))));
+        lines.push(format!("  To bring your version back: git layer restore {name} --theirs {}", literal_list(missing(true))));
+        lines.push(format!("  To accept the deletion: git layer add {name} {}", list(missing(true))));
+    }
+    if missing(false).chain(missing(true)).next().is_some() {
         lines.push(format!("  A copy of your edits: git stash show -p \"{}\"", edits_of(name)));
     }
     if !kept.is_empty() {
@@ -410,10 +417,24 @@ fn run() -> Result<i32> {
                 rest.remove(0);
             }
             let result = core.add(name, &rest, force)?;
-            say(&format!("{shown}: {} updated, {} new files staged", result.updated, result.added));
+            say(&format!("{shown}: {} updated, {} new files staged", result.updated, result.added.len()));
+            if !result.added.is_empty() {
+                say(&format!("  New in the layer: {}", engine::preview(&result.added)));
+            }
             if !result.deleted.is_empty() {
                 say(&format!("  Deleted from the layer, because they are not on disk: {}", engine::preview(&result.deleted)));
                 say(&format!("  To bring them back: git layer restore {shown} --staged --worktree {}", literal_list(&result.deleted)));
+            }
+            if result.solved {
+                say(&format!("  A copy of your edits from before the conflict: git stash show -p \"{}\"", edits_of(shown)));
+            }
+            if !result.absent.is_empty() {
+                say(&format!("  Still in the layer, but not on disk: {}", engine::preview(&result.absent)));
+                say(&format!("  To bring them back: git layer on {shown}. To delete them from the layer: git layer add {shown} {}", list(&result.absent)));
+            }
+            if !result.unfinished.is_empty() {
+                let files = engine::preview(&result.unfinished);
+                say(&format!("  Still in conflict, and not on disk: {files}. To see how to finish: git layer status"));
             }
             if !result.in_the_way.is_empty() {
                 let files = engine::preview(&result.in_the_way);

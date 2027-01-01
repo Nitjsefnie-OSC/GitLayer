@@ -30,6 +30,7 @@ pub struct Git<'a> {
     in_cwd: bool,
     with_hooks: bool,
     untranslated: bool,
+    offline: bool,
     input: Option<Vec<u8>>,
 }
 
@@ -110,6 +111,7 @@ impl Repo {
             in_cwd: false,
             with_hooks: false,
             untranslated: false,
+            offline: false,
             input: None,
         }
     }
@@ -229,6 +231,12 @@ impl<'a> Git<'a> {
         self
     }
 
+    /// Only with what is in this computer: in a partial clone, Git would ask the server for what is missing.
+    pub fn offline(mut self) -> Self {
+        self.offline = true;
+        self
+    }
+
     /// The answer is read by the program, so it cannot be translated.
     pub fn untranslated(mut self) -> Self {
         self.untranslated = true;
@@ -276,6 +284,9 @@ impl<'a> Git<'a> {
         }
         if self.untranslated {
             command.env("LC_ALL", "C");
+        }
+        if self.offline {
+            command.env("GIT_NO_LAZY_FETCH", "1");
         }
         command.stdin(if self.input.is_some() { Stdio::piped() } else { Stdio::null() });
         command.stdout(Stdio::piped()).stderr(Stdio::piped());

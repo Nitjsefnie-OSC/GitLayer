@@ -4,11 +4,11 @@ GitLayer is experimental. This page lists what is known, most important first.
 
 ## Where an edit can be lost
 
-To regular Git, the files of a layer are ignored files, and **Git overwrites or deletes ignored files without asking**. It has no way to mark one as "ask first". What is staged with `git layer add` or committed to the layer is safe. What is only on disk can be lost when:
+To regular Git, the files of a layer are ignored files, and **Git overwrites or deletes ignored files without asking**. It has no way to mark one as "ask first". What is committed to the layer is safe. What is staged with `git layer add` is safe too, and when a command replaces it with something that Git wrote, the message says how to see it. What is only on disk can be lost when:
 
-- **You switch to a branch that has the same path**, or that has a file where the layer has a folder. Run `git layer add` or commit first: what is staged comes back. A file in conflict comes back as the update left it, without what you had already solved.
+- **You switch to a branch that has the same path**, or that has a file where the layer has a folder. Run `git layer add` or commit first: what is staged comes back. A file in conflict does not come back by itself: `git layer status` gives the command, and what you had already solved is lost.
 - **You run `git switch layer/<name>` right after an edit.** Run `git layer status` first, and Git refuses.
-- **Another Git command brings the same path:** `merge` (also when you abort it), `pull`, `rebase`, `cherry-pick`, `revert`, `am`, `stash pop`, `reset --hard`, `checkout <commit> -- <file>` or `restore --source`. It is the same case as the branch switch, mostly without a message.
+- **Another Git command brings the same path:** `merge` (also when you abort it), `pull`, `rebase`, `cherry-pick`, `revert`, `am`, `stash pop`, `reset --hard`, `checkout <commit> -- <file>` or `restore --source`. It is the same case as the branch switch, mostly without a message. What one of them leaves in the place of a layer file looks like an edit of the layer: see it with `git layer diff` before `git layer add`.
 - **You run `git clean -x` or `-X`, or `git stash -a`.** Commit first; `git layer restore <name> .` brings back what was committed. `git clean` without them does not touch layers, except files that a `!` rule in a `.gitignore` shows to Git: with `.claude/*` and `!.claude/settings.json`, that file is not protected.
 - **You delete a worktree where a layer is on**, with `git worktree remove` or a program that does it. Run `git layer off` first. The same goes for `git submodule deinit` with a layer inside the submodule.
 - **The folder of a layer file is out of the project's `git sparse-checkout`.** `set`, `add`, `reapply` and `clean` of that command delete the file.
@@ -18,7 +18,7 @@ To regular Git, the files of a layer are ignored files, and **Git overwrites or 
 It can also happen to files that are not the layer's:
 
 - **In another worktree of the same repository.** The ignore rules are shared by all of them. A file of yours with a path that a layer has here is ignored there too, and Git does not warn before replacing it or deleting that worktree, even with every layer off there. `git layer status`, `add` and `off` name these files.
-- **What a `.gitignore` of the layer ignores.** While the layer is on, its rules count for the whole project: a new file of yours that matches one is not in `git status`, and Git replaces it without asking. When the layer is off, `git add .` takes what only those rules kept out.
+- **What a `.gitignore` of the layer ignores.** While the layer is on, its rules count for the whole project: a new file of yours that matches one is not in `git status`, and Git replaces it without asking. When the layer is off, `git add .` takes what only those rules kept out. A `!` rule in it does the opposite: while the layer is on, `git add .` takes a file that the project ignores and that rule matches, such as `secrets.json`.
 - **What a `.gitattributes` of the layer matches.** While the layer is on, it also counts for the files of the project: with `*.bin filter=lfs`, Git commits them to the main branch as Git LFS pointers, and with `*.txt text` it changes their line endings.
 - **What you put in a folder that has the place of a layer file**, when the name of that file has a dot, such as `conf.d`: Git ignores the folder too.
 - **An ignored file inside a folder of the layer**, such as `conf/mine.local`, when you switch to a branch where `conf` is a file. Git does it with any folder where everything is ignored.
