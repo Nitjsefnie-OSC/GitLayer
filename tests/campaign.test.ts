@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { branch, elsewhere, fixture, gitExe, inRepo, paths, pull, rules, seed, state, stopAt, type Fixture } from './helpers.ts';
+import { branch, elsewhere, fixture, gitExe, inRepo, meanwhile, paths, pull, rules, seed, state, stopAfter, stopAt, type Fixture } from './helpers.ts';
 
 // Situations found by using GitLayer as people do, in many real scenarios.
 
@@ -459,9 +459,9 @@ test('an update that dies after it puts the edits aside keeps the staged version
   f.write('a.md', 'disk\n2\n3\n4\n5\n');
   pull(f, { 'a.md': '1\n2\n3\n4\nfive\n' });
   stopAt(f, 'stash list', ['on', 'ai']);
-  assert.match(f.layer(['on', 'ai']), /is in stash@\{0\}/);
+  assert.match(f.layer(['on', 'ai']), /git show "refs\/gitlayer\/ai\/edits\^2:<path>"/);
   assert.equal(f.read('a.md'), 'disk\n2\n3\n4\nfive\n');
-  assert.equal(f.git(['show', 'stash@{0}^2:a.md']), 'staged\n2\n3\n4\n5\n');
+  assert.deepEqual([f.git(['show', 'refs/gitlayer/ai/edits^2:a.md']), f.git(['stash', 'list'])], ['staged\n2\n3\n4\n5\n', '']);
 }));
 
 test('an update that stopped halfway leaves alone the files of the branch selected after it', () => inRepo(f => {
@@ -512,8 +512,8 @@ test('an update keeps the staged version that was different from the file', () =
   f.write('b.md', 'theirs\n');
   const update = f.layer(['on', 'ai']);
   assert.deepEqual([f.read('a.md'), f.read('b.md')], ['on disk\n', 'theirs\n']);
-  assert.match(update, /is in stash@\{0\}: git show "stash@\{0\}\^2:<path>"/);
-  assert.equal(f.git(['show', 'stash@{0}^2:a.md']), 'staged\n');
+  assert.match(update, /different from the file: git show "refs\/gitlayer\/ai\/edits\^2:<path>"/);
+  assert.equal(f.git(['show', 'refs/gitlayer/ai/edits^2:a.md']), 'staged\n');
 }));
 
 test('a name that this system refuses stops the update before anything changes', { skip: !windows }, () => inRepo(f => {
@@ -580,7 +580,7 @@ test('adding a folder says when nothing there can enter the layer', () => inRepo
   f.git(['commit', '-m', 'ignore']);
   seed(f, 'ai', { 'notes/a.md': 'a\n' });
   f.write('build/out.txt', 'out\n');
-  assert.match(f.layer(['add', 'ai', 'build']), /Nothing to add in build\n.*git layer add -f ai build\n/);
+  assert.match(f.layer(['add', 'ai', 'build']), /Nothing to add in build\n.*git layer add -f ai <file>\n/);
   assert.doesNotMatch(f.layer(['add', 'ai', 'notes']), /Nothing/);
   assert.match(f.layer(['add', '-f', 'ai', 'build']), /0 updated, 1 new/);
 }));
@@ -1254,3 +1254,174 @@ test('edits wait when a file has other capitals and another content after an upd
   assert.deepEqual([f.read('A.md'), state(f, 'ai').inStash, state(f, 'ai').conflicts], [lines(100), true, []]);
   assert.equal(f.git(['show', 'stash@{0}:a.md']), `mine\n${lines(1)}`);
 }));
+
+const pages = '1\n2\n3\n4\n5\n';
+test('a staged change goes back to the disk before an update, when its file was hidden and its place is free', () => inRepo(f => {
+  branch(f, 'theirs', { 'a.md': 'project\n' });
+  seed(f, 'ai', { 'a.md': pages });
+  f.write('a.md', `${pages}mine\n`);
+  f.layer(['add', 'ai', 'a.md']);
+  f.git(['merge', '--ff-only', 'theirs']);
+  f.layer(['status']);
+  // No hook of Git says that this one frees the place.
+  f.git(['reset', '--hard', 'HEAD~1']);
+  pull(f, { 'a.md': `theirs\n${pages}` });
+  f.layer(['on', 'ai']);
+  assert.equal(f.read('a.md'), `theirs\n${pages}mine\n`);
+}));
+
+test('giving up a staged change that is not on disk says how to see it', () => inRepo(f => {
+  branch(f, 'theirs', { 'a.md': 'project\n' });
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  f.write('a.md', 'mine\n');
+  f.layer(['add', 'ai', 'a.md']);
+  f.git(['switch', 'theirs']);
+  pull(f, { 'a.md': 'two\n' });
+  assert.match(f.layer(['on', 'ai'], { ok: false }).stderr, /staged change of yours is in a hidden file: a\.md[^]*git layer diff ai --staged[^]*git layer restore ai --staged a\.md/);
+  const content = /a\.md: what was staged is not on disk[^]*git cat-file blob ([0-9a-f]+)/.exec(f.layer(['restore', 'ai', '--staged', 'a.md'], { ok: false }).stderr)?.[1];
+  assert.ok(content);
+  assert.equal(f.git(['cat-file', 'blob', content]), 'mine\n');
+  assert.equal(f.read('a.md'), 'project\n');
+}));
+
+test('the command suggested for an ignored file takes only that file', () => inRepo(f => {
+  f.write('.gitignore', '.env\n*.local.md\n');
+  f.git(['add', '.']);
+  f.git(['commit', '-m', 'ignore']);
+  seed(f, 'ai', { 'docs/a.md': 'a\n' });
+  f.write('.env', 'SECRET=1\n');
+  f.write('docs/b.local.md', 'notes\n');
+  const command = /git layer (add -f ai .+)/.exec(f.layer(['add', 'ai', 'b.local.md'], { cwd: join(f.root, 'docs'), ok: false }).stderr)?.[1];
+  assert.equal(command, 'add -f ai b.local.md');
+  f.layer(command.split(' '), { cwd: join(f.root, 'docs') });
+  assert.deepEqual(paths(state(f, 'ai').staged), ['docs/b.local.md']);
+}));
+
+test('git stash pop after a conflict does not bring the edits from before it back', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'a\nb\nc\n' });
+  f.write('a.md', 'a\nmine\nc\n');
+  pull(f, { 'a.md': 'a\ntheirs\nc\n' });
+  f.layer(['on', 'ai'], { ok: false });
+  f.write('a.md', 'a\nboth\nc\n');
+  f.layer(['commit', 'ai', '-am', 'solved']);
+  f.write('a.md', 'a\nboth\nc\nthe work of today\n');
+  // With nothing of the project to stash, the second command would take whatever is there.
+  f.git(['stash']);
+  f.git(['stash', 'pop'], { ok: false });
+  assert.equal(f.read('a.md'), 'a\nboth\nc\nthe work of today\n');
+  assert.equal(f.git(['show', 'refs/gitlayer/ai/edits:a.md']), 'a\nmine\nc\n');
+}));
+
+test('the layer turned on first has the path again after another branch had it, also when it was updated there', () => inRepo(f => {
+  branch(f, 'theirs', { 'a.md': 'project\n' });
+  for (const name of ['ai', 'a']) {
+    seed(f, name, { 'a.md': `${name}\n` });
+    f.layer(['off', name]);
+  }
+  f.layer(['on', 'ai']);
+  f.layer(['on', 'a']);
+  f.git(['switch', 'theirs']);
+  f.git(['switch', 'main']);
+  assert.equal(f.read('a.md'), 'ai\n');
+  f.git(['switch', 'theirs']);
+  pull(f, { 'a.md': 'ai, updated\n' });
+  f.layer(['on', 'ai']);
+  f.git(['switch', 'main']);
+  assert.equal(f.read('a.md'), 'ai, updated\n');
+}));
+
+test('an update that dies right after Git writes the files leaves none of them to the project', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  pull(f, { 'a.md': 'two\n', 'secret/new.md': 'theirs\n' });
+  stopAfter(f, 'checkout -q --detach', ['on', 'ai']);
+  assert.equal(f.read('secret/new.md'), 'theirs\n');
+  assert.equal(f.git(['status', '--porcelain']), '');
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.read('a.md'), rules(f)], ['two\n', ['/a.md', '/secret/new.md']]);
+  // The same for a new file of the user that comes back from the stash.
+  f.write('a.md', 'two\nmine\n');
+  f.write('mine.md', 'mine\n');
+  f.layer(['add', 'ai', '.']);
+  pull(f, { 'a.md': 'three\ntwo\n' });
+  stopAfter(f, 'stash apply', ['on', 'ai']);
+  assert.equal(f.read('mine.md'), 'mine\n');
+  assert.equal(f.git(['status', '--porcelain']), '');
+}));
+
+test('an update that does not start leaves no rule for the files that did not come', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  f.write('a.md', 'mine\n');
+  pull(f, { 'a.md': 'two\n', 'new.md': 'theirs\n' });
+  stopAt(f, 'stash push', ['on', 'ai']);
+  assert.deepEqual(rules(f), ['/a.md']);
+}));
+
+for (const [args, place] of [[['add', 'ai', '.'], 'ls-files --others'], [['commit', 'ai', '-am', 'mine'], 'var GIT_EDITOR']] as const) {
+  test(`${args[0]} stops when the project goes to another branch at the same moment`, () => inRepo(f => {
+    branch(f, 'theirs', { 'a.md': 'project\n' });
+    seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
+    f.write('b.md', 'two\n');
+    const { status, stderr } = meanwhile(f, place, '-c hook.gitlayer.enabled=false switch theirs', [...args]);
+    assert.equal(f.read('a.md'), 'project\n');
+    assert.deepEqual([status, /has just changed to another branch/.test(stderr)], [1, true], stderr);
+    assert.equal(f.git(['show', 'layer/ai:a.md']), 'one\n');
+    assert.deepEqual([paths(state(f, 'ai').staged), paths(state(f, 'ai').modified)], [[], ['b.md']]);
+    f.layer(['commit', 'ai', '-am', 'mine']);
+    assert.deepEqual([f.git(['show', 'layer/ai:a.md']), f.git(['show', 'layer/ai:b.md'])], ['one\n', 'two\n']);
+  }));
+}
+
+test('add and commit wait for a Git command that is writing in the project, except inside its hooks', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  f.write('a.md', 'two\n');
+  const lock = join(f.root, '.git/index.lock');
+  writeFileSync(lock, '');
+  assert.match(f.layer(['commit', 'ai', '-am', 'two'], { ok: false }).stderr, /Another Git command is working in the project[^]*Nothing was committed/);
+  assert.equal(f.git(['show', 'layer/ai:a.md']), 'one\n');
+  f.env.GIT_INDEX_FILE = lock;
+  f.layer(['commit', 'ai', '-am', 'two']);
+  delete f.env.GIT_INDEX_FILE;
+  assert.equal(f.git(['show', 'layer/ai:a.md']), 'two\n');
+}));
+
+test('a path typed with other capitals gets the name that is on disk', { skip: !windows }, () => inRepo(f => {
+  seed(f, 'ai', { 'docs/a.md': 'a\n' });
+  f.write('docs/CLAUDE.md', 'one\n');
+  const typed = (path: string): string => f.layer(['add', 'ai', path], { ok: false }).stderr;
+  assert.match(typed('docs/claude.md'), /'docs\/claude\.md' is docs\/CLAUDE\.md on disk/);
+  f.layer(['add', 'ai', 'docs/CLAUDE.md']);
+  f.layer(['commit', 'ai', '-m', 'two']);
+  f.write('docs/CLAUDE.md', 'two\n');
+  assert.match(typed('docs/claude.md'), /is docs\/CLAUDE\.md on disk/);
+  assert.match(typed('Docs'), /'Docs' is docs on disk/);
+  // The layer has this name, and the user changed the capitals on disk.
+  renameSync(join(f.root, 'docs/CLAUDE.md'), join(f.root, 'docs/Claude.md'));
+  f.layer(['add', 'ai', 'docs/CLAUDE.md']);
+  assert.deepEqual(paths(state(f, 'ai').staged), ['docs/CLAUDE.md']);
+}));
+
+test('a context that somebody deleted by hand has a way out', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  f.write('a.md', 'mine\n');
+  rmSync(join(f.root, '.git/worktrees/ai'), { recursive: true });
+  assert.match(f.layer(['on', 'ai'], { ok: false }).stderr, /Git does not know a layer that is on[^]*\.git\/layers too/);
+  rmSync(join(f.root, '.git/layers/ai'), { recursive: true });
+  f.layer(['on', 'ai']);
+  assert.equal(f.read('a.md'), 'mine\n');
+  f.layer(['add', 'ai', 'a.md']);
+  assert.deepEqual(paths(state(f, 'ai').staged), ['a.md']);
+}));
+
+test('a command says that the Git of an interrupted one is still working', { skip: !windows }, async () => {
+  const f = fixture();
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  const admin = '.git/worktrees/ai';
+  f.write(`${admin}/layer-busy`, '2147483647\n');
+  f.write(`${admin}/index.lock`, '');
+  await held(f, `${admin}/index.lock`, () => {
+    assert.match(f.layer(['on', 'ai'], { ok: false }).stderr, /Git is still writing the files of layer ai/);
+  });
+  f.layer(['on', 'ai']);
+  assert.equal(state(f, 'ai').interrupted, false);
+  f.cleanup();
+});

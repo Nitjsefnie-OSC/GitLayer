@@ -194,16 +194,37 @@ export function pull(f: Fixture, files: Record<string, string | null>): void {
   f.git(['update-ref', 'refs/heads/layer/ai', f.git(['rev-parse', 'HEAD'], { cwd: tree }).trim()]);
   f.git(['worktree', 'remove', tree]);
 }
-/** Runs a command that dies when it is about to call this command of Git. */
-export function stopAt(f: Fixture, place: string, args: string[]): void {
+/** Runs a command of GitLayer with this script in the place of Git. */
+function through(f: Fixture, cmd: string[], sh: string[], args: string[]): FixtureCommandResult {
   const windows = process.platform === 'win32';
   const script = join(dirname(f.root), 'home', windows ? 'stop.cmd' : 'stop.sh');
-  writeFileSync(script, windows
-    ? `@echo off\r\necho %* | findstr /C:"${place}" >nul && exit /b 1\r\n"${gitExe}" %*\r\n`
-    : `#!/bin/sh\ncase "$*" in *"${place}"*) exit 1;; esac\nexec "${gitExe}" "$@"\n`, { mode: 0o755 });
+  writeFileSync(script, windows ? ['@echo off', ...cmd, ''].join('\r\n') : ['#!/bin/sh', ...sh, ''].join('\n'), { mode: 0o755 });
   f.env.GIT_LAYER_GIT = script;
-  const { status, stderr } = f.layer(args, { ok: false });
+  const result = f.layer(args, { ok: false });
   f.env.GIT_LAYER_GIT = gitExe;
+  return result;
+}
+/** Runs a command that dies when it is about to call this command of Git. */
+export function stopAt(f: Fixture, place: string, args: string[]): void {
+  const { status, stderr } = through(f,
+    [`echo %* | findstr /C:"${place}" >nul && exit /b 1`, `"${gitExe}" %*`],
+    [`case "$*" in *"${place}"*) exit 1;; esac`, `exec "${gitExe}" "$@"`], args);
   assert.equal(status, 1, `${args.join(' ')} should have stopped at ${place}: ${stderr}`);
+}
+/** Runs a command that dies right after this command of Git ends. */
+export function stopAfter(f: Fixture, place: string, args: string[]): void {
+  const mark = join(dirname(f.root), 'home/stopped');
+  const { status, stderr } = through(f,
+    [`if exist "${mark}" exit /b 1`, `echo %* | findstr /C:"${place}" >nul && type nul > "${mark}"`, `"${gitExe}" %*`],
+    [`[ -e "${mark}" ] && exit 1`, `case "$*" in *"${place}"*) : > "${mark}";; esac`, `exec "${gitExe}" "$@"`], args);
+  assert.ok(existsSync(mark), `${args.join(' ')} should have called ${place}`);
+  rmSync(mark);
+  assert.equal(status, 1, `${args.join(' ')} should have stopped after ${place}: ${stderr}`);
+}
+/** Runs a command while another terminal uses regular Git: it does so right before this command of Git. */
+export function meanwhile(f: Fixture, place: string, other: string, args: string[]): FixtureCommandResult {
+  return through(f,
+    [`echo %* | findstr /C:"${place}" >nul && "${gitExe}" -C "${f.root}" ${other} >nul 2>nul`, `"${gitExe}" %*`],
+    [`case "$*" in *"${place}"*) "${gitExe}" -C "${f.root}" ${other} >/dev/null 2>&1;; esac`, `exec "${gitExe}" "$@"`], args);
 }
 export const rules = (f: Fixture): string[] => readFileSync(join(f.root, '.git/info/exclude'), 'utf8').split('\n').filter(line => line.startsWith('/'));

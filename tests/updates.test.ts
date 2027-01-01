@@ -59,7 +59,7 @@ test('an update that conflicts with an edit marks the file, explains itself and 
   assert.equal(updated.status, 1);
   assert.match(updated.stderr, /1 in conflict: "a b\.md"/);
   assert.match(updated.stderr, /git layer add ai "a b\.md"\n.*git layer commit ai/);
-  assert.match(updated.stderr, /copy of your edits is in stash@\{0\}/);
+  assert.match(updated.stderr, /copy of your edits: git stash show -p "refs\/gitlayer\/ai\/edits"/);
   assert.match(f.read('a b.md'), mark);
   assert.equal(f.read('other.md'), 'other edit\n');
   assert.deepEqual([f.read('hidden.md'), f.read('taken.md'), f.read('free.md')], ['main\n', 'main\n', 'free file of the user\n']);
@@ -73,7 +73,7 @@ test('an update that conflicts with an edit marks the file, explains itself and 
   assert.match(f.layer(['commit', 'ai', '-m', 'early'], { ok: false }).stderr, /in conflict: a b\.md\. Run git layer status/);
   assert.notEqual(f.git(['switch', 'layer/ai'], { ok: false }).status, 0);
   assert.match(f.read('a b.md'), mark);
-  assert.equal(f.git(['show', 'stash@{0}:a b.md']), 'MINE\n2\n');
+  assert.equal(f.git(['show', 'refs/gitlayer/ai/edits:a b.md']), 'MINE\n2\n');
 
   f.write('a b.md', 'BOTH\n2\n');
   assert.match(f.layer(['add', 'ai', 'a b.md']), /1 updated/);
@@ -98,7 +98,7 @@ test('conflicts without markers: a file deleted on one side or binary, and givin
   assert.match(updated.stderr, /give up your edits instead: git layer restore ai --staged --worktree deleted-here\.md image\.bin\n/);
   assert.deepEqual(state(f, 'ai').conflicts, [{ path: 'deleted-here.md', deleted: false }, { path: 'deleted-there.md', deleted: true }, { path: 'image.bin', deleted: false }]);
   assert.deepEqual([f.read('deleted-here.md'), f.read('deleted-there.md')], ['THEIRS\n', 'MINE\n']);
-  assert.equal(f.git(['show', 'stash@{0}:image.bin']), 'mine\0');
+  assert.equal(f.git(['show', 'refs/gitlayer/ai/edits:image.bin']), 'mine\0');
   // Switching to a branch with the same path does not leave the layer's commands unusable.
   f.git(['switch', '-c', 'other']);
   f.write('image.bin', 'other\0');
@@ -186,8 +186,8 @@ test('git stash used in another terminal during an update is not taken for the e
   f.write('a.md', 'CONFLICT\n2\n3\n4\nMINE\n');
   f.write('app/base.txt', 'second');
   assert.match(f.layer(['on', 'ai'], { ok: false }).stderr, /1 in conflict: a\.md/);
-  assert.deepEqual(stashes(f).sort(), ['On main: mine first', 'On main: mine second', 'copy of your edits to layer/ai from before an update']);
-  assert.equal(f.git(['show', 'stash@{0}:a.md']), 'CONFLICT\n2\n3\n4\nMINE\n');
+  assert.deepEqual(stashes(f).sort(), ['On main: mine first', 'On main: mine second']);
+  assert.equal(f.git(['show', 'refs/gitlayer/ai/edits:a.md']), 'CONFLICT\n2\n3\n4\nMINE\n');
 }));
 
 test('edits put aside by an update that died come back, whatever was left of the layer', () => inRepo(f => {
@@ -239,7 +239,7 @@ test('edits that cannot come back yet stay in the stash, and nothing of the user
   f.write('notes.local', 'written again\n');
   const refused = f.layer(['on', 'ai'], { ok: false });
   assert.equal(refused.status, 1);
-  assert.match(refused.stderr, /not in the files\. They are only in stash@\{0\}[\s\S]*move your file[\s\S]*git stash show -p "stash@\{0\}"/);
+  assert.match(refused.stderr, /are waiting in stash@\{0\}[\s\S]*move your file[\s\S]*git stash show -p "stash@\{0\}"/);
   assert.equal(f.read('notes.local'), 'written again\n');
   assert.equal(state(f, 'ai').interrupted, false, 'the layer can be used meanwhile');
   assert.match(f.layer(['off', 'ai'], { ok: false }).stderr, /Edits of yours to ai/);
@@ -254,8 +254,8 @@ test('edits that cannot come back yet stay in the stash, and nothing of the user
   elsewhere(f, 'ai', { 'a.md': 'THEIRS\n2\n3\n' });
   f.write('a.md', 'NEW\n2\n3\n');
   const both = f.layer(['on', 'ai'], { ok: false }).stderr;
-  const copy = /copy of your edits is in (stash@\{\d\})/.exec(both)?.[1] ?? '';
-  const waiting = /only in (stash@\{\d\})/.exec(both)?.[1] ?? '';
+  const copy = /copy of your edits: git stash show -p "(.+?)"/.exec(both)?.[1] ?? '';
+  const waiting = /waiting in (stash@\{\d\})/.exec(both)?.[1] ?? '';
   assert.equal(f.git(['show', `${copy}:a.md`]), 'NEW\n2\n3\n');
   assert.equal(f.git(['show', `${waiting}:a.md`]), 'OLD\n2\n3\n');
   f.write('a.md', 'NEW\n2\n3\n');
