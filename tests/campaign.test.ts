@@ -1158,6 +1158,41 @@ test('work inside a submodule does not hold an update or off back, and stays the
   assert.deepEqual([state(f, 'ai').active, f.read('vendor/lib.txt')], [false, 'lib\nmine\n']);
 }));
 
+test('a submodule at another commit goes through an update and off, and stays at that commit', () => inRepo(f => {
+  const library = join(dirname(f.root), 'library');
+  mkdirSync(library);
+  const inLibrary = (args: string[]): string => f.git(['-c', 'user.name=L', '-c', 'user.email=l@example.invalid', ...args], { cwd: library }).trim();
+  inLibrary(['init', '-b', 'main']);
+  for (const text of ['one', 'two']) inLibrary(['commit', '--allow-empty', '-m', text]);
+  writeFileSync(join(dirname(f.root), 'home/gitconfig'), '[protocol "file"]\n\tallow = always\n');
+  f.layer(['create', 'ai']);
+  f.git(['switch', 'layer/ai']);
+  f.git(['submodule', 'add', library.replaceAll('\\', '/'), 'vendor']);
+  for (const path of ['a.md', 'shared.md']) f.write(path, 'one\n');
+  f.git(['add', '.']);
+  f.git(['commit', '-m', 'submodule']);
+  f.git(['switch', 'main']);
+  f.layer(['on', 'ai']);
+  f.git(['add', '-f', 'shared.md']);
+  f.git(['commit', '-m', 'shared is of the project now']);
+  const older = inLibrary(['rev-parse', 'HEAD~1']);
+  f.git(['checkout', '-q', older], { cwd: join(f.root, 'vendor') });
+  const at = (): string => f.git(['rev-parse', 'HEAD'], { cwd: join(f.root, 'vendor') }).trim();
+  for (const [i, staged] of [false, true].entries()) {
+    f.write('a.md', `one\nmine ${i}\n`);
+    if (staged) f.layer(['add', 'ai', 'vendor']);
+    pull(f, { 'shared.md': `theirs ${i}\n` });
+    f.layer(['on', 'ai']);
+    assert.deepEqual([f.read('a.md'), at(), f.git(['stash', 'list']), f.git(['status', '--porcelain'])], [`one\nmine ${i}\n`, older, '', '']);
+    assert.deepEqual([paths(state(f, 'ai').hidden), paths(state(f, 'ai').modified)], [['shared.md'], ['a.md', 'vendor']]);
+    f.layer(['restore', 'ai', 'a.md']);
+  }
+  f.layer(['off', 'ai']);
+  assert.deepEqual([state(f, 'ai').active, at()], [false, older]);
+  f.layer(['on', 'ai']);
+  assert.deepEqual([paths(state(f, 'ai').modified), at()], [['vendor'], older]);
+}));
+
 test('off with a submodule does not end while a file saved at that instant is there', () => inRepo(f => {
   withSubmodule(f);
   const script = join(dirname(f.root), 'home', windows ? 'save.cmd' : 'save.sh');
