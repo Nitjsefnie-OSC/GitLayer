@@ -1369,7 +1369,7 @@ test('add does not say that it staged a file when a commit that is open would ta
   f.write('new.md', 'new\n');
   const answer = join(dirname(f.root), 'answer');
   // Another terminal, while the commit waits.
-  hook(f, `env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "${f.root}" layer add ai new.md >"${answer}" 2>&1 && echo staged >>"${answer}"\nexit 0`);
+  hook(f, `env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_CONFIG_PARAMETERS git -C "${f.root}" layer add ai new.md >"${answer}" 2>&1 && echo staged >>"${answer}"\nexit 0`);
   f.layer(['commit', 'ai', '-am', 'two']);
   hook(f, 'exit 0');
   assert.match(readFileSync(answer, 'utf8'), /Another Git command is working in layer ai[^]*Nothing was changed/);
