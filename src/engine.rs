@@ -1201,7 +1201,7 @@ impl GitLayer {
                     differ.as_chunks::<2>().0.iter().filter(|[status, file]| status == kind && left(file)).map(|[_, file]| file.clone()).collect()
                 };
                 let missing = of("D");
-                taken.extend(self.left_by_merge(moves, &of("M"))?);
+                taken.extend(self.left_by_git(moves, &of("M"))?);
                 if moves.iter().any(|event| beyond_head(&event.subject)) {
                     taken.extend(missing);
                 } else if !missing.is_empty() {
@@ -1238,18 +1238,35 @@ impl GitLayer {
         Ok(())
     }
 
-    /// The ones of these files that have what a merged commit has, byte by byte. Git leaves them so when the project had deleted
-    /// them, and `git rm --cached` does not take them away. They are not edits of the layer.
-    fn left_by_merge(&self, moves: &[HeadEvent], files: &[String]) -> Result<Vec<String>> {
-        let mut found = Vec::new();
-        for event in moves.iter().filter(|event| !files.is_empty() && event.subject.contains("erge")).take(20) {
-            let theirs = format!("{}^2", event.commit);
-            let there: HashSet<String> = self.repo.git(["ls-tree", "-r", "--name-only", "-z", &theirs]).attempt()?.list().into_iter().collect();
-            for file in files.iter().filter(|file| there.contains(*file)) {
-                let whole = self.repo.git(["cat-file", "--filters", &format!("{theirs}:{file}")]).attempt()?;
-                if !found.contains(file) && whole.ok() && files::read(&self.on_disk(file))?.is_some_and(|content| content == whole.bytes) {
-                    found.push(file.clone());
+    /// The ones of these files that have what a visited or merged commit has, byte by byte. Git leaves them so after
+    /// `git rm --cached`, and when a merge brings a file that the project had deleted. They are not edits of the layer.
+    fn left_by_git(&self, moves: &[HeadEvent], files: &[String]) -> Result<Vec<String>> {
+        let mut commits: Vec<String> = Vec::new();
+        for event in moves {
+            if commits.len() < 20 && !commits.contains(&event.commit) {
+                commits.push(event.commit.clone());
+                if event.subject.contains("erge") {
+                    commits.push(format!("{}^2", event.commit));
                 }
+            }
+        }
+        // One question per line, and one line per answer.
+        let asked = files.iter().filter(|file| !file.contains('\n')).flat_map(|file| commits.iter().map(move |commit| (file, format!("{commit}:{file}"))));
+        let asked: Vec<(&String, String)> = asked.collect();
+        if asked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let questions: String = asked.iter().flat_map(|(_, place)| [place.as_str(), "\n"]).collect();
+        let there = self.repo.git(["cat-file", "--batch-check=%(objectname)"]).input(questions).attempt()?;
+        let (mut found, mut compared) = (Vec::new(), HashSet::new());
+        for ((file, place), object) in asked.iter().zip(there.text().lines()) {
+            let missing = !object.bytes().all(|letter| letter.is_ascii_hexdigit());
+            if missing || found.contains(*file) || !compared.insert((*file, object.to_owned())) {
+                continue;
+            }
+            let whole = self.repo.git(["cat-file", "--filters", place]).attempt()?;
+            if whole.ok() && files::read(&self.on_disk(file))?.is_some_and(|content| content == whole.bytes) {
+                found.push((*file).clone());
             }
         }
         Ok(found)

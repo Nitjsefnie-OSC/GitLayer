@@ -32,7 +32,7 @@ It can also happen to files that are not the layer's:
 - `git mv` of a folder takes the layer's files that are inside. To the layer they were deleted: move them back, or add them in the new place with `git layer add`.
 - `git layer add` and `commit` wait for a Git command that is writing in the project, and refuse after two seconds. An open `git commit -a` counts as one.
 - With a layer on, each switch to another commit also runs GitLayer, which makes it slower.
-- The hook needs a Git that reads hooks from its configuration. It was checked with 2.56. An older Git, such as the one inside some programs, ignores it. Then hidden files only come back with `git layer on`, and after you visit `layer/<name>` the rules stay until the next `git layer` command: a new file of yours with one of those paths is not in `git status`, and Git replaces it without asking.
+- The hook needs Git 2.54, the first that reads hooks from its configuration. An older one, such as the one inside some programs, ignores it. Then hidden files only come back with `git layer on`, and after you visit `layer/<name>` the rules stay until the next `git layer` command: a new file of yours with one of those paths is not in `git status`, and Git replaces it without asking.
 - `git worktree list` shows the layers that are on.
 - `git layer restore` refuses to write where there is a file or folder that is not the layer's, and options of `git restore` that it does not know.
 - An update stops when a hidden file has a staged change, or when something of yours is where one of the layer's files was. The message says how to continue.
@@ -49,5 +49,5 @@ It can also happen to files that are not the layer's:
 ## Not tested yet
 
 - Linux and macOS.
-- Git older than 2.56. The minimum of 2.36 comes from the documentation of the options used.
+- The versions of Git between 2.36 and 2.56. The tests run with these two.
 - Commit signing with GPG. Signing with SSH, Git LFS, filters, line endings and submodules were checked in small scenarios.

@@ -25,7 +25,7 @@ git layer on ai                      # and comes back
 
 ## Install
 
-You need [Git](https://git-scm.com) 2.36 or newer. GitLayer is one small program, with nothing else to install.
+You need [Git](https://git-scm.com) 2.36 or newer. With 2.54 or newer, the files of a layer also come back by themselves after a branch switch. GitLayer is one small program, with nothing else to install.
 
 1. Download `git-layer-windows-x64.zip` from the [latest release](https://github.com/rabrunos/GitLayer/releases/latest).
 2. Extract `git-layer.exe` to a folder of its own, such as `%LOCALAPPDATA%\GitLayer`.
