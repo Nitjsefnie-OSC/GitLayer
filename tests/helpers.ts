@@ -194,7 +194,9 @@ export function pull(f: Fixture, files: Record<string, string | null>): void {
       writeFileSync(join(tree, path), text);
     }
   }
-  f.git(['add', '.'], { cwd: tree });
+  // The rules of the layer that is on also count in this folder.
+  const written = Object.keys(files).filter(path => files[path] !== null);
+  if (written.length) f.git(['add', '-f', '--', ...written], { cwd: tree });
   f.git(['commit', '-m', 'colleague'], { cwd: tree });
   f.git(['update-ref', 'refs/heads/layer/ai', f.git(['rev-parse', 'HEAD'], { cwd: tree }).trim()]);
   f.git(['worktree', 'remove', tree]);

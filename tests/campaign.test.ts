@@ -263,10 +263,12 @@ for (const [before, after] of [['a', 'a/y.md'], ['a/y.md', 'a'], ['notes.md', 'N
     const top = (path: string): string => path.split('/')[0] ?? '';
     assert.deepEqual([f.read(before), readdirSync(f.root).includes(top(before))], ['one\n', true]);
     const { staged, modified, hidden } = state(f, 'ai');
-    assert.deepEqual([staged, modified, hidden, f.git(['status', '--porcelain'])], [[], [], [], '']);
+    // Git takes a file off the disk before its filter fails, and the old version needs the same filter.
+    assert.deepEqual([staged, modified, hidden, f.git(['status', '--porcelain'])], [[], [], [{ path: 'k.sec', by: null }], '']);
+    assert.match(f.layer(['status']), /hidden k\.sec \(free: git layer on ai brings it back\)/);
     filter(f, true);
     f.layer(['on', 'ai']);
-    assert.deepEqual([f.read(after), readdirSync(f.root).includes(top(after))], ['theirs\n', true]);
+    assert.deepEqual([f.read(after), f.read('k.sec'), readdirSync(f.root).includes(top(after))], ['theirs\n', 'two\n', true]);
     assert.deepEqual([state(f, 'ai').modified, f.git(['status', '--porcelain'])], [[], '']);
   }));
 }
@@ -318,7 +320,7 @@ for (const lock of [false, true]) {
     died(f, before, lock);
     // The user took off the last line, and the new version has another one after it.
     f.layer(['on', 'ai'], { ok: false });
-    assert.equal(f.git(['show', 'stash@{0}:a.md']), '1\n2\n');
+    assert.equal(f.git(['show', 'refs/gitlayer/ai/edits:a.md']), '1\n2\n');
     assert.deepEqual([f.read('own.env'), state(f, 'ai').hidden], ['KEY=1\n', [{ path: 'own.env', by: 'untracked file' }]]);
   }));
 }
