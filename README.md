@@ -35,7 +35,7 @@ cd GitLayer
 cargo install --path . --locked
 ```
 
-Open a new terminal and run `git layer help`. Git finds the program by its name and runs it only when you type the command: nothing stays open. To update, run `git pull` and the last command again.
+Open a new terminal and run `git layer help`. Git finds the program by its name and runs it only when you type the command: nothing stays open. To update, run `git pull` and the last command again. To remove it, first run `git layer off` for each layer that is on, and then `cargo uninstall gitlayer`.
 
 ## Commands
 
