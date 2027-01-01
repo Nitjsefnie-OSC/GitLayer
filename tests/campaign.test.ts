@@ -1293,6 +1293,7 @@ test('the command suggested for an ignored file takes only that file', () => inR
   f.write('docs/b.local.md', 'notes\n');
   const command = /git layer (add -f ai .+)/.exec(f.layer(['add', 'ai', 'b.local.md'], { cwd: join(f.root, 'docs'), ok: false }).stderr)?.[1];
   assert.equal(command, 'add -f ai b.local.md');
+  assert.match(f.layer(['add', '-f', 'ai'], { ok: false }).stderr, /Name what to include/);
   f.layer(command.split(' '), { cwd: join(f.root, 'docs') });
   assert.deepEqual(paths(state(f, 'ai').staged), ['docs/b.local.md']);
 }));
@@ -1356,8 +1357,12 @@ test('an update that does not start leaves no rule for the files that did not co
   assert.deepEqual(rules(f), ['/a.md']);
 }));
 
-for (const [args, place] of [[['add', 'ai', '.'], 'ls-files --others'], [['commit', 'ai', '-am', 'mine'], 'var GIT_EDITOR']] as const) {
-  test(`${args[0]} stops when the project goes to another branch at the same moment`, () => inRepo(f => {
+for (const [args, place, when] of [
+  [['add', 'ai', '.'], 'ls-files --others', 'just before'],
+  [['add', 'ai', '.'], 'add -A -f', 'while Git reads the files'],
+  [['commit', 'ai', '-am', 'mine'], 'var GIT_EDITOR', 'just before'],
+] as const) {
+  test(`${args[0]} stops when the project goes to another branch ${when}`, () => inRepo(f => {
     branch(f, 'theirs', { 'a.md': 'project\n' });
     seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
     f.write('b.md', 'two\n');
@@ -1370,6 +1375,18 @@ for (const [args, place] of [[['add', 'ai', '.'], 'ls-files --others'], [['commi
     assert.deepEqual([f.git(['show', 'layer/ai:a.md']), f.git(['show', 'layer/ai:b.md'])], ['one\n', 'two\n']);
   }));
 }
+
+test('a commit that took the file of another branch says how to put back the one of the layer', () => inRepo(f => {
+  branch(f, 'theirs', { 'a.md': 'project\n' });
+  seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
+  f.write('b.md', 'two\n');
+  const { stderr } = meanwhile(f, 'commit -am', '-c hook.gitlayer.enabled=false switch theirs', ['commit', 'ai', '-am', 'mine']);
+  const command = /files of that branch: a\.md\.\n.*git layer (restore ai .+)\n/.exec(stderr)?.[1];
+  assert.ok(command, stderr);
+  f.layer(command.split(' '));
+  f.layer(['commit', 'ai', '-m', 'correct']);
+  assert.deepEqual([f.git(['show', 'layer/ai:a.md']), f.git(['show', 'layer/ai:b.md']), f.read('a.md')], ['one\n', 'two\n', 'project\n']);
+}));
 
 test('add and commit wait for a Git command that is writing in the project, except inside its hooks', () => inRepo(f => {
   seed(f, 'ai', { 'a.md': 'one\n' });

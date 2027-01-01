@@ -96,7 +96,7 @@ test('the advice for a conflict after switching branches does not mix the branch
   f.layer(['on', 'ai'], { ok: false });
   f.git(['switch', 'other']);
   const status = f.layer(['status']);
-  assert.match(status, /the file on disk is the one of the selected branch: notes\.md\n.*git layer restore ai --staged notes\.md\n/);
+  assert.match(status, /the file on disk is the one of the selected branch: notes\.md\n.*git stash show -p "refs\/gitlayer\/ai\/edits"\n.*git layer restore ai --staged notes\.md\n/);
   assert.doesNotMatch(status, /git layer add|--worktree/);
   assert.match(f.layer(['add', 'ai', '.'], { ok: false }).stderr, /'notes\.md' is in conflict in the layer, and the file on disk is now the one of branch other/);
   assert.match(f.layer(['commit', 'ai', '-a', '-m', 'all'], { ok: false }).stderr, /'notes\.md' is in conflict in the layer, and the file on disk is now the one of branch other/);
