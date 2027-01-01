@@ -2887,8 +2887,9 @@ impl GitLayer {
                 unfinished.insert(file.clone());
                 continue;
             }
-            if status == "D" {
-                gone.insert(file.clone());
+            // When the update had deleted the file, Git only says that it is in conflict.
+            let missing = status == "D" || conflicts.iter().any(|item| item.missing && item.path == *file);
+            if missing && gone.insert(file.clone()) {
                 deleted.push(file.clone());
                 if is_folder(file)? {
                     replaced.push(file.clone());
