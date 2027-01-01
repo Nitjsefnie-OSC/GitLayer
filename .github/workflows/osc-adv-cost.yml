@@ -1,0 +1,76 @@
+name: OSC folder rule cost
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: '40-character commit SHA to measure against its parent'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  cost:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.target_ref }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Build both
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "checked-out SHA: $(git rev-parse HEAD)"
+          mkdir -p "$RUNNER_TEMP/after" "$RUNNER_TEMP/before"
+          cargo build --release --locked
+          cp target/release/git-layer.exe "$RUNNER_TEMP/after/"
+          git checkout -q HEAD~1
+          cargo build --release --locked
+          cp target/release/git-layer.exe "$RUNNER_TEMP/before/"
+      - name: Measure
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/cost.mjs" <<'JS'
+          import { execFileSync } from 'node:child_process';
+          import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
+          import { join, delimiter } from 'node:path';
+          const temp = process.env.RUNNER_TEMP;
+          const median = list => list.sort((a, b) => a - b)[list.length >> 1];
+          for (const count of [1000, 5000]) for (const round of [1, 2]) for (const which of ['before', 'after']) {
+            const root = join(temp, `repo-${which}-${count}-${round}`);
+            mkdirSync(root);
+            const env = { ...process.env, PATH: join(temp, which) + delimiter + process.env.PATH };
+            const git = (...args) => execFileSync('git', args, { cwd: root, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+            const time = (...args) => { const start = performance.now(); git(...args); return performance.now() - start; };
+            git('init', '-q', '-b', 'main');
+            for (const [key, value] of [['user.name', 'a'], ['user.email', 'a@example.invalid'], ['core.autocrlf', 'false']]) git('config', key, value);
+            writeFileSync(join(root, 'app.txt'), 'a\n');
+            git('add', '.'); git('commit', '-qm', 'app');
+            git('layer', 'create', 'ai'); git('layer', 'on', 'ai');
+            for (let i = 0; i < count; i++) {
+              if (i % 50 === 0) mkdirSync(join(root, `docs/d${i / 50}`), { recursive: true });
+              writeFileSync(join(root, `docs/d${Math.floor(i / 50)}/f${i}.md`), `${i}\n`);
+            }
+            const add = time('layer', 'add', 'ai', '.');
+            git('layer', 'commit', 'ai', '-m', 'files');
+            git('status'); git('status');
+            const many = (n, ...args) => median(Array.from({ length: n }, () => time(...args)));
+            const status = many(11, 'status', '--porcelain'), layer = many(11, 'layer', 'status');
+            const full = many(7, '-c', 'core.untrackedCache=false', 'status', '--porcelain');
+            const off = [], on = [];
+            for (let i = 0; i < 3; i++) { off.push(time('layer', 'off', 'ai')); on.push(time('layer', 'on', 'ai')); }
+            const ms = value => `${Math.round(value)}`;
+            console.log(`COST ${count} files, round ${round}, ${which}: git status ${ms(status)}, without cache ${ms(full)}, layer status ${ms(layer)}, add ${ms(add)}, on ${ms(median(on))}, off ${ms(median(off))} ms`);
+            rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+          }
+          JS
+          node "$RUNNER_TEMP/cost.mjs"
