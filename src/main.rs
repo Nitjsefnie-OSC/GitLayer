@@ -3,6 +3,7 @@
 mod engine;
 mod files;
 mod git;
+mod import;
 mod json;
 
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -30,6 +31,8 @@ const HELP: &str = "GitLayer — use layer/<name> branches as layers on top of t
   git layer create <name>                 create the empty branch layer/<name>
   git layer on <name>                     put the layer's files into the project
   git layer off <name>                    take the files out; the branch stays
+  git layer import <address> <name>...    bring the files of layers from another repository
+  git layer import <address> [--all]      show the layers it has, or bring all of them
   git layer list|status [--json] [--read-only]
   git layer add [-f] <name> [path...]     (default: . in the current folder)
   git layer commit <name> [git commit options]
@@ -359,6 +362,63 @@ fn turn_on(core: &mut GitLayer, name: Option<&str>) -> Result<i32> {
     Ok(i32::from(done.waiting.is_some()))
 }
 
+fn import_layers(core: &GitLayer, args: &[String]) -> Result<i32> {
+    let (options, args): (Vec<&String>, Vec<&String>) = args.iter().partition(|arg| arg.starts_with('-'));
+    if let Some(option) = options.iter().find(|option| option.as_str() != "--all") {
+        return fail(format!("Unknown option: {option}"));
+    }
+    let all = !options.is_empty();
+    let Some((address, names)) = args.split_first() else {
+        return fail("From where? Give the address of the repository, as in git clone, and then the name of the layer.");
+    };
+    if all && !names.is_empty() {
+        return fail("Give the names of the layers or --all, not both.");
+    }
+    import::clear(core)?;
+    let source = import::resolve(core, address)?;
+    let there = import::available(core, &source)?;
+    let known = || there.keys().map(String::as_str).collect::<Vec<_>>();
+    if names.is_empty() && !all {
+        say(&format!("Layers in {address}:\n  {}", known().join("\n  ")));
+        say(&format!("To import one: git layer import {address} {}\nTo import all: git layer import {address} --all", known()[0]));
+        return Ok(0);
+    }
+    let mut wanted = Vec::new();
+    for name in names {
+        // As in Git: the name there, and the one here.
+        let (from, to) = name.split_once(':').unwrap_or((name, name));
+        let [from, to] = [from, to].map(|name| name.strip_prefix("layer/").unwrap_or(name));
+        if !there.contains_key(from) {
+            return fail(format!("{address} has no layer {from}. It has: {}", known().join(", ")));
+        }
+        if let Err(Error(message)) = core.refuse_taken_name(to) {
+            return fail(format!("{message}\nTo import it with another name: git layer import {address} {from}:<name>"));
+        }
+        wanted.push((from.to_owned(), to.to_owned()));
+    }
+    for name in there.keys().filter(|_| all) {
+        let same = wanted.iter().find(|(other, _)| engine::mixed_up(other, name));
+        let free = same.map_or_else(
+            || core.refuse_taken_name(name),
+            |(other, _)| fail(format!("On Windows, Git would mix it with {other}, which has different capitals.")),
+        );
+        match free {
+            Ok(()) => wanted.push((name.clone(), name.clone())),
+            Err(Error(message)) => say(&format!("{name}: not imported. {message}\n  To import it with another name: git layer import {address} {name}:<name>")),
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(0);
+    }
+    let done = import::import(core, &source, &there, &wanted)?;
+    for layer in &done {
+        say(&format!("{}: imported, {} {}", layer.name, layer.files, if layer.files == 1 { "file" } else { "files" }));
+    }
+    let name = if let [only] = done.as_slice() { &only.name } else { "<name>" };
+    say(&format!("To put the files into the project: git layer on {name}"));
+    Ok(0)
+}
+
 fn run() -> Result<i32> {
     let mut args = Vec::new();
     for arg in std::env::args_os().skip(1) {
@@ -402,10 +462,13 @@ fn run() -> Result<i32> {
             }
             return Ok(0);
         }
-        "create" | "on" | "off" | "add" | "commit" | "diff" | "restore" | "log" | "after-switch" => {}
+        "create" | "import" | "on" | "off" | "add" | "commit" | "diff" | "restore" | "log" | "after-switch" => {}
         _ => return fail(format!("Unknown command: {command}\n{HELP}")),
     }
     let mut core = GitLayer::open(&cwd, false)?;
+    if command == "import" {
+        return import_layers(&core, &rest);
+    }
     let force = command == "add" && matches!(rest.first().map(String::as_str), Some("-f" | "--force"));
     if force {
         rest.remove(0);

@@ -6,6 +6,7 @@ GitLayer is a small program that calls the official Git. It does not implement o
 | --- | --- |
 | `src/engine.rs` | What each operation does |
 | `src/main.rs` | Commands and messages |
+| `src/import.rs` | Layers from another repository |
 | `src/git.rs` | Running Git |
 | `src/files.rs` | Paths and disk access |
 | `src/json.rs` | The answer of `status --json` |
@@ -52,6 +53,7 @@ The hook exists only while a layer is on. It uses the hooks that Git reads from 
 | `on` | `worktree add`, `read-tree` and `checkout-index`, never with `-f`: Git does not overwrite an existing file. |
 | `off` | `sparse-checkout reapply` with a pattern that includes nothing: Git checks each file before removing it. |
 | `add` | `diff-files` and `ls-files` choose the paths, and one `git add` receives them all. |
+| `import` | `fetch --depth=1` into a temporary repository inside `.git`, `fast-export` and `fast-import` to bring the files, and `commit-tree`. This way it also works between repositories with different object formats (SHA-1 and SHA-256), where `git fetch` refuses. It is deleted at the end, and GitLayer first checks that every file arrived. |
 | `commit`, `diff`, `restore`, `log` | The same Git commands, with the terminal handed to them. |
 | Update with pending edits | `stash push`, `checkout`, `stash apply` and `stash drop`. |
 | Update that fails halfway | The index and `HEAD` from before go back, and `checkout-index -f` restores the files that Git had changed. |

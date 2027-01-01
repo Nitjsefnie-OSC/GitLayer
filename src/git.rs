@@ -31,6 +31,8 @@ pub struct Git<'a> {
     with_hooks: bool,
     untranslated: bool,
     offline: bool,
+    talking: bool,
+    objects: Option<String>,
     input: Option<Vec<u8>>,
 }
 
@@ -112,6 +114,8 @@ impl Repo {
             with_hooks: false,
             untranslated: false,
             offline: false,
+            talking: false,
+            objects: None,
             input: None,
         }
     }
@@ -243,6 +247,18 @@ impl<'a> Git<'a> {
         self
     }
 
+    /// Uses the network: Git may ask for a password, and says by itself what went wrong.
+    pub fn talking(mut self) -> Self {
+        self.talking = true;
+        self
+    }
+
+    /// Reads and writes the objects in this folder, and not in the one of the repository.
+    pub fn objects(mut self, folder: String) -> Self {
+        self.objects = Some(folder);
+        self
+    }
+
     fn name(&self) -> String {
         format!("git {}", self.args.first().map(|name| name.to_string_lossy()).unwrap_or_default())
     }
@@ -267,9 +283,8 @@ impl<'a> Git<'a> {
         self.attempt_with(&[])
     }
 
-    fn attempt_with(self, options: &[&str]) -> Result<Output> {
+    fn prepare(&self, options: &[&str]) -> Command {
         let repo = self.repo;
-        let name = self.name();
         let mut command = repo.command(if self.in_cwd || repo.root.is_empty() { &repo.cwd } else { &repo.root }, self.layer);
         command.args(options);
         if let Some(layer) = self.layer.filter(|_| !self.with_hooks) {
@@ -288,15 +303,23 @@ impl<'a> Git<'a> {
         if self.offline {
             command.env("GIT_NO_LAZY_FETCH", "1");
         }
+        if let Some(folder) = &self.objects {
+            command.env("GIT_OBJECT_DIRECTORY", folder);
+        }
         command.stdin(if self.input.is_some() { Stdio::piped() } else { Stdio::null() });
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.stdout(Stdio::piped()).stderr(if self.talking { Stdio::inherit() } else { Stdio::piped() });
         #[cfg(windows)]
-        {
+        if !self.talking {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = command.spawn().map_err(|error| not_started(&error))?;
+        command
+    }
+
+    fn attempt_with(self, options: &[&str]) -> Result<Output> {
+        let name = self.name();
+        let mut child = self.prepare(options).spawn().map_err(|error| not_started(&error))?;
         let pipe = child.stdin.take();
         let output = thread::scope(|scope| {
             if let (Some(mut pipe), Some(input)) = (pipe, self.input) {
@@ -308,6 +331,27 @@ impl<'a> Git<'a> {
         let output = output.map_err(|error| Error(format!("{name} could not be read: {error}")))?;
         Ok(Output { code: output.status.code().unwrap_or(1), err: String::from_utf8_lossy(&output.stderr).trim().to_owned(), bytes: output.stdout })
     }
+}
+
+/// Runs both at the same time: what the first one writes is what the second one reads.
+pub fn relay(from: Git, to: Git) -> Result<()> {
+    let mut writer = from.prepare(&[]).spawn().map_err(|error| not_started(&error))?;
+    let pipe = writer.stdout.take().map_or_else(Stdio::null, Stdio::from);
+    // The command holds the pipe. Without it, the writer knows when the reader is gone.
+    let reader = to.prepare(&[]).stdin(pipe).spawn().map_err(|error| not_started(&error))?;
+    let (written, read) = both(|| writer.wait_with_output(), || reader.wait_with_output());
+    let mut messages = Vec::new();
+    for (name, output) in [(from.name(), written), (to.name(), read)] {
+        let output = output.map_err(|error| Error(format!("{name} could not be read: {error}")))?;
+        if !output.status.success() {
+            let message = String::from_utf8_lossy(&output.stderr);
+            // The report of fast-import goes away with the temporary repository.
+            let message = message.lines().filter(|line| !line.starts_with("fast-import: dumping")).collect::<Vec<_>>().join("\n").trim().to_owned();
+            messages.push(if message.is_empty() { format!("{name} failed") } else { message });
+        }
+    }
+    // When one of them stops, the other one may complain too, and only both tell which was the first.
+    if messages.is_empty() { Ok(()) } else { fail(messages.join("\n")) }
 }
 
 /// Runs both at the same time. Independent Git commands spend their time waiting, so together they cost one.

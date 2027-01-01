@@ -229,7 +229,7 @@ struct Stub {
 }
 
 pub struct GitLayer {
-    repo: Repo,
+    pub repo: Repo,
     /// Branch selected in regular Git, without refs/heads/; empty when HEAD is detached.
     branch: String,
     tips: BTreeMap<String, String>,
@@ -522,6 +522,13 @@ fn rules_of(path: &str, file: bool) -> Vec<String> {
     let rule = rule(path);
     let folder = file.then(|| format!("!{rule}/"));
     std::iter::once(rule).chain(folder).collect()
+}
+
+/// Whether a part of the two names differs only in capitals, as in `ai` and `AI`, or `team/a` and `Team/b`. On Windows, they
+/// share a file or a folder in `.git/refs`, and Git takes one branch for the other.
+pub fn mixed_up(one: &str, other: &str) -> bool {
+    let different = one.split('/').zip(other.split('/')).find(|(one, other)| one != other);
+    different.is_some_and(|(one, other)| one.to_lowercase() == other.to_lowercase())
 }
 
 /// A name as a literal rule of `info/exclude`.
@@ -1571,18 +1578,35 @@ impl GitLayer {
         (0..self.layers.len()).filter(move |other| *other != at && self.layers[*other].name == self.layers[at].name)
     }
 
-    pub fn create(&self, given: Option<&str>) -> Result<String> {
-        let name = layer_name(given)?;
+    /// Whether a new layer can have this name.
+    pub fn refuse_taken_name(&self, name: &str) -> Result<()> {
         // Git makes the branch, but `git layer on` cannot make the context of a layer with this name, nor of one such as a/@.
         if name.rsplit('/').next() == Some("@") {
             return fail(format!("A layer cannot be named {name}. Use another name in the place of @."));
         }
-        if self.tips.contains_key(&name) {
+        if self.tips.contains_key(name) {
             return fail(format!("Layer {name} already exists."));
         }
-        if let Some(remotes) = self.remotes.get(&name) {
+        self.refuse_mixed_up(name)?;
+        if let Some(remotes) = self.remotes.get(name) {
             return fail(format!("Layer {name} already exists on {}; use git layer on {name}.", remotes.join(", ")));
         }
+        Ok(())
+    }
+
+    /// Git itself does not notice when one of the two branches is only in `packed-refs`, and the new one takes its place.
+    fn refuse_mixed_up(&self, name: &str) -> Result<()> {
+        match self.tips.keys().find(|other| mixed_up(other, name)) {
+            Some(other) => fail(format!(
+                "Layer {other} already exists, and {name} has different capitals. On Windows, Git would mix the two. Use the same capitals, or another name."
+            )),
+            None => Ok(()),
+        }
+    }
+
+    pub fn create(&self, given: Option<&str>) -> Result<String> {
+        let name = layer_name(given)?;
+        self.refuse_taken_name(&name)?;
         let tree = self.repo.git(["mktree"]).run()?.line();
         let commit = self.repo.git(["commit-tree", &tree]).input(format!("Initialize Layer {name}\n")).run()?.line();
         self.repo.git(["branch", "--no-track", &format!("layer/{name}"), &commit]).run()?;
@@ -1658,6 +1682,7 @@ impl GitLayer {
                     return fail(format!("Layer {name} exists on {}; choose one with git branch layer/{name} <remote>/layer/{name}.", several.join(", ")));
                 }
             };
+            self.refuse_mixed_up(&name)?;
             self.repo.git(["branch", "--track", &format!("layer/{name}"), &format!("{remote}/layer/{name}")]).run()?;
             let tip = self.repo.git(["rev-parse", &format!("refs/heads/layer/{name}")]).run()?.line();
             self.tips.insert(name.clone(), tip);
@@ -3649,6 +3674,16 @@ mod tests {
         assert_eq!(read("-mdocs a.md --author me -v"), ["a.md"]);
         assert_eq!(read("--message=docs -- -m docs"), ["-m", "docs"]);
         assert_eq!(read("-m x --pathspec-fr=list --pathspec-file-nul"), ["--pathspec-fr=list"]);
+    }
+
+    #[test]
+    fn names_with_different_capitals_are_mixed_up() {
+        for (one, other) in [("ai", "AI"), ("team/a", "Team/b"), ("ação/a", "AÇÃO/a"), ("ai", "AI/x"), ("x/ai/y", "x/Ai/z")] {
+            assert!(mixed_up(one, other) && mixed_up(other, one), "{one} {other}");
+        }
+        for (one, other) in [("ai", "ai"), ("team/a", "team/b"), ("a/x", "b/X"), ("ai", "ai/x"), ("ai", "aid")] {
+            assert!(!mixed_up(one, other) && !mixed_up(other, one), "{one} {other}");
+        }
     }
 
     #[test]

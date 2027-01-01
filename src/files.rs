@@ -239,6 +239,11 @@ pub fn create_folder(path: &str) -> Result<()> {
     done(path, fs::create_dir_all(disk(path)))
 }
 
+/// Removes a folder that GitLayer created, with everything inside. What cannot be removed stays.
+pub fn remove_folder(path: &str) {
+    let _ = fs::remove_dir_all(disk(path));
+}
+
 /// Replaces the file in one step: a crash halfway must not take its old content with it.
 pub fn replace(path: &str, content: &[u8]) -> Result<()> {
     let draft = format!("{path}.layer");
