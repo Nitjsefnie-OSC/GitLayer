@@ -1517,7 +1517,7 @@ test('a file in conflict that a branch replaced can be brought back', () => inRe
   assert.match(f.git(['switch', 'theirs'], { ok: false }).stderr, /Layer ai: theirs has its own version of a\.md, which was in conflict/);
   f.git(['switch', 'main']);
   const status = f.layer(['status']);
-  assert.match(status, /not on disk[^]*: a\.md\n.*git layer restore ai --merge a\.md\n.*git stash show -p "refs\/gitlayer\/ai\/edits"/);
+  assert.match(status, /no longer on disk[^]*: a\.md\n.*git layer restore ai --merge a\.md\n.*git stash show -p "refs\/gitlayer\/ai\/edits"/);
   assert.doesNotMatch(status, /To finish/);
   f.layer(['restore', 'ai', '--merge', 'a.md']);
   assert.match(f.read('a.md'), /<<<<<<< .*\ntheirs\n=======\nmine\n>>>>>>> /);
