@@ -1629,7 +1629,12 @@ impl GitLayer {
             core.repo.git(["update-index", "--no-skip-worktree", "-z", "--stdin"]).layer(layer).input(joined(files)).run()?;
             Ok(core.repo.git(["ls-files", "-m", "-z"]).layer(layer).run()?.list())
         })?;
-        let different: HashSet<String> = different.into_iter().collect();
+        let mut different: HashSet<String> = different.into_iter().collect();
+        for file in files {
+            if different.contains(file) && self.is_module(at, file)? {
+                different.remove(file);
+            }
+        }
         let equal: Vec<String> = files.iter().filter(|file| !different.contains(*file)).cloned().collect();
         let filtered = if equal.is_empty() { HashSet::new() } else { self.filtered(at, &equal)? };
         let mut same = Vec::new();
@@ -1646,6 +1651,20 @@ impl GitLayer {
             }
         }
         Ok(same)
+    }
+
+    /// The folder has a submodule that Git put there, at any commit. No command of a layer changes or deletes it, so it stays
+    /// when the layer leaves, and it is still the layer's when it comes back.
+    fn is_module(&self, at: usize, file: &str) -> Result<bool> {
+        let place = self.on_disk(file);
+        let link = join(&place, ".git");
+        if files::written(&link)?.is_none() {
+            return Ok(false);
+        }
+        let text = files::read_text(&link)?.unwrap_or_default();
+        let target = text.trim().strip_prefix("gitdir: ").and_then(|path| files::inside(&self.repo.git_dir, &absolute(&place, path)));
+        Ok(target.is_some_and(|path| path.starts_with("modules/"))
+            && self.repo.git(["ls-files", "-s", "--", file]).layer(&self.layers[at]).run()?.line().starts_with("160000 "))
     }
 
     /// The file on disk is, byte by byte, what Git writes for the one in the index.
@@ -2265,9 +2284,7 @@ impl GitLayer {
             return Ok(true);
         }
         let (visible, hidden): (HashSet<&String>, HashSet<&String>) = (held.visible.iter().collect(), held.hidden.iter().collect());
-        // The commit of a submodule is in its own folder, which nobody touched.
-        let ask = ["diff", "--name-status", "--no-renames", "--ignore-submodules=all", "-z", &format!("{edits}^1"), edits];
-        let edited = self.repo.git(ask).run()?.list();
+        let edited = self.repo.git(["diff", "--name-status", "--no-renames", "-z", &format!("{edits}^1"), edits]).run()?.list();
         // The update can have changed only the capitals of a name. On Windows it is the same file, and Git merges it when it
         // sees that one comes from the other.
         let renamed = |file: &String| -> Result<bool> {
@@ -2330,7 +2347,15 @@ impl GitLayer {
             self.begin(at, "")?;
             self.give_way(at)?;
         }
-        let changes = self.changes(at)?;
+        let mut changes = self.changes(at)?;
+        // The commit where a submodule is stays with it.
+        let mut modules = Vec::new();
+        for item in &changes.modified {
+            if self.is_module(at, &item.path)? && !changes.staged.iter().any(|staged| staged.path == item.path) {
+                modules.push(item.path.clone());
+            }
+        }
+        changes.modified.retain(|item| !modules.contains(&item.path));
         let new: HashSet<String> = changes.staged.iter().filter(|item| item.status == 'A').map(|item| item.path.clone()).collect();
         if resumed {
             // After an interruption, missing or partial files are expected; edited content still blocks.
@@ -2342,6 +2367,7 @@ impl GitLayer {
                     preview(&pending)
                 ));
             }
+            self.hide(at, &modules)?;
             return self.take_out(at, "off");
         }
         let pending = changes.paths();
@@ -2366,6 +2392,7 @@ impl GitLayer {
                 preview(&pending)
             ));
         }
+        self.hide(at, &modules)?;
         self.take_out(at, "off")
     }
 
