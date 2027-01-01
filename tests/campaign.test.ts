@@ -753,7 +753,7 @@ test('an update that fails says that the edits of an older one are in the stash'
   f.git([inContext(f), `--work-tree=${f.root}`, 'stash', 'push', '-m', 'your edits to layer/ai, waiting for the update']);
   filter(f, false);
   assert.match(f.layer(['on', 'ai'], { ok: false }).stderr, /was not updated[^]*Edits of yours to ai, from an update that did not finish, are in git stash/);
-  assert.match(f.layer(['off', 'ai'], { ok: false }).stderr, /To see them: git stash show -p "stash@\{0\}"/);
+  assert.match(f.layer(['off', 'ai'], { ok: false }).stderr, /To see them: git stash show -p "stash@\{0\}"[^]*git stash drop "stash@\{0\}"/);
   assert.match(f.layer(['status']), /^ai: active; .*edits of yours are in git stash: run on to put them back/m);
   assert.equal(state(f, 'ai').inStash, true);
   filter(f, true);
@@ -1284,6 +1284,81 @@ test('giving up a staged change that is not on disk says how to see it', () => i
   assert.equal(f.read('a.md'), 'project\n');
 }));
 
+test('add says how to see the staged change that it replaces in a file that was hidden', () => inRepo(f => {
+  branch(f, 'theirs', { 'a.md': 'project\n' });
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  f.write('a.md', 'mine\n');
+  f.layer(['add', 'ai', 'a.md']);
+  f.git(['switch', 'theirs']);
+  f.git(['rm', '-q', '--cached', 'a.md']);
+  f.git(['commit', '-qm', 'not of the project']);
+  const { status, stderr } = f.layer(['add', 'ai', 'a.md'], { ok: false });
+  const content = /a\.md: what was staged is not on disk[^]*git cat-file blob ([0-9a-f]+)/.exec(stderr)?.[1];
+  assert.ok(content, stderr);
+  assert.deepEqual([status, f.git(['cat-file', 'blob', content]), f.read('a.md')], [0, 'mine\n', 'project\n']);
+}));
+
+test('a new file in the place of a staged deletion is visible to Git, which does not replace it', () => inRepo(f => {
+  branch(f, 'theirs', { 'a.md': 'project\n' });
+  seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
+  rmSync(join(f.root, 'a.md'));
+  f.layer(['add', 'ai', '.']);
+  f.write('a.md', 'new\n');
+  assert.equal(f.git(['status', '--porcelain']), '?? a.md\n');
+  assert.notEqual(f.git(['switch', 'theirs'], { ok: false }).status, 0);
+  f.layer(['commit', 'ai', '-m', 'without a.md']);
+  assert.deepEqual([f.read('a.md'), f.files('layer/ai'), f.git(['status', '--porcelain'])], ['new\n', ['b.md'], '?? a.md\n']);
+}));
+
+test('a file that Git does not show because of a layer of another worktree is named', () => inRepo(f => {
+  seed(f, 'ai', { 'a.md': 'one\n' });
+  const other = join(dirname(f.root), 'other');
+  f.git(['worktree', 'add', '-q', '-b', 'other', other]);
+  f.layer(['on', 'ai'], { cwd: other });
+  writeFileSync(join(other, 'new.md'), 'of other\n');
+  f.layer(['add', 'ai', 'new.md'], { cwd: other });
+  const named = /does not show these files of yours[^]*another worktree: new\.md\n.*git layer add -f \S+ new\.md/;
+  assert.doesNotMatch(f.layer(['status']), named);
+  f.write('new.md', 'of main\n');
+  for (const command of [['add', 'ai', '.'], ['status'], ['off', 'ai'], ['status']]) assert.match(f.layer(command), named, command.join(' '));
+  f.layer(['on', 'ai']);
+  f.layer(['add', '-f', 'ai', 'new.md']);
+  assert.doesNotMatch(f.layer(['status']), named);
+  assert.deepEqual([paths(state(f, 'ai').staged), f.read('new.md')], [['new.md'], 'of main\n']);
+}));
+
+test('add names the new files that git add also takes, because of a rule of the project', () => inRepo(f => {
+  f.write('.gitignore', '*.md\n!a.md\n');
+  f.git(['add', '.']);
+  f.git(['commit', '-m', 'rules']);
+  f.layer(['create', 'ai']);
+  f.layer(['on', 'ai']);
+  f.write('a.md', 'one\n');
+  f.write('b.txt', 'one\n');
+  assert.match(f.layer(['add', 'ai', 'a.md', 'b.txt']), /git add \. also takes these to the project.*: a\.md$/m);
+  f.write('c.txt', 'one\n');
+  assert.doesNotMatch(f.layer(['add', 'ai', 'c.txt']), /also takes/);
+}));
+
+const lfs = spawnSync(gitExe, ['lfs', 'version']).status === 0;
+test('Git LFS in a layer leaves nothing in the project and installs its hooks where Git looks for them', { skip: !lfs }, () => inRepo(f => {
+  for (const [key, value] of Object.entries({ clean: 'git-lfs clean -- %f', smudge: 'git-lfs smudge -- %f', process: 'git-lfs filter-process', required: 'true' })) f.git(['config', `filter.lfs.${key}`, value]);
+  f.layer(['create', 'ai']);
+  f.layer(['on', 'ai']);
+  f.write('.gitattributes', '*.bin filter=lfs -text\n');
+  f.write('m.bin', 'content\n');
+  f.layer(['add', 'ai', '.gitattributes', 'm.bin']);
+  assert.ok(existsSync(join(dirname(f.root), 'home/hooks/pre-push')));
+  f.layer(['commit', 'ai', '-m', 'one']);
+  assert.match(f.git(['show', 'layer/ai:m.bin']), /^version https:\/\/git-lfs/);
+  f.write('m.bin', 'edited\n');
+  f.layer(['status']);
+  f.layer(['restore', 'ai', 'm.bin']);
+  f.layer(['off', 'ai']);
+  f.layer(['on', 'ai']);
+  assert.deepEqual([f.read('m.bin'), readdirSync(f.root).sort(), f.git(['status', '--porcelain'])], ['content\n', ['.git', '.gitattributes', 'app', 'm.bin'], '']);
+}));
+
 test('the command suggested for an ignored file takes only that file', () => inRepo(f => {
   f.write('.gitignore', '.env\n*.local.md\n');
   f.git(['add', '.']);
@@ -1409,6 +1484,7 @@ test('add notices a switch in a repository that stores the branches in reftable'
   f.git(['refs', 'migrate', '--ref-format=reftable']);
   branch(f, 'theirs', { 'a.md': 'project\n' });
   seed(f, 'ai', { 'a.md': 'one\n' });
+  f.write('a.md', 'two\n');
   const { status } = meanwhile(f, 'add -A -f', '-c hook.gitlayer.enabled=false switch theirs', ['add', 'ai', 'a.md']);
   assert.deepEqual([status, paths(state(f, 'ai').staged)], [1, []]);
 }));
@@ -1443,7 +1519,7 @@ test('a file that the project left to the user stays when an update deletes the 
 test('the files of an update that died in Git keep their rules while other commands run', () => inRepo(f => {
   seed(f, 'ai', { 'a.md': 'one\n' });
   pull(f, { 'a.md': 'two\n', 'secret/new.md': 'theirs\n' });
-  stopAt(f, 'checkout -q --detach', ['on', 'ai']);
+  stopAfter(f, 'checkout -q --detach', ['on', 'ai'], false);
   // Git had written this one, and not yet the index.
   f.write('secret/new.md', 'theirs\n');
   f.layer(['status']);

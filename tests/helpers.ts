@@ -211,15 +211,16 @@ export function stopAt(f: Fixture, place: string, args: string[]): void {
     [`case "$*" in *"${place}"*) exit 1;; esac`, `exec "${gitExe}" "$@"`], args);
   assert.equal(status, 1, `${args.join(' ')} should have stopped at ${place}: ${stderr}`);
 }
-/** Runs a command that dies right after this command of Git ends. */
-export function stopAfter(f: Fixture, place: string, args: string[]): void {
+/** Runs a command that dies right after this command of Git ends or, when it does not `run`, right before. */
+export function stopAfter(f: Fixture, place: string, args: string[], run = true): void {
   const mark = join(dirname(f.root), 'home/stopped');
+  const dead = { cmd: `if exist "${mark}" exit /b 3`, sh: `[ -e "${mark}" ] && exit 3` };
   const { status, stderr } = through(f,
-    [`if exist "${mark}" exit /b 1`, `echo %* | findstr /C:"${place}" >nul && type nul > "${mark}"`, `"${gitExe}" %*`],
-    [`[ -e "${mark}" ] && exit 1`, `case "$*" in *"${place}"*) : > "${mark}";; esac`, `exec "${gitExe}" "$@"`], args);
+    [dead.cmd, `echo %* | findstr /C:"${place}" >nul && type nul > "${mark}"`, ...run ? [] : [dead.cmd], `"${gitExe}" %*`],
+    [dead.sh, `case "$*" in *"${place}"*) : > "${mark}";; esac`, ...run ? [] : [dead.sh], `exec "${gitExe}" "$@"`], args);
   assert.ok(existsSync(mark), `${args.join(' ')} should have called ${place}`);
   rmSync(mark);
-  assert.equal(status, 1, `${args.join(' ')} should have stopped after ${place}: ${stderr}`);
+  assert.equal(status, 1, `${args.join(' ')} should have stopped ${run ? 'after' : 'before'} ${place}: ${stderr}`);
 }
 /** Runs a command while another terminal uses regular Git: it does so right before this command of Git. */
 export function meanwhile(f: Fixture, place: string, other: string, args: string[]): FixtureCommandResult {
