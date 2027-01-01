@@ -28,6 +28,7 @@ pub struct Git<'a> {
     config: Vec<String>,
     args: Vec<OsString>,
     in_cwd: bool,
+    with_hooks: bool,
     untranslated: bool,
     input: Option<Vec<u8>>,
 }
@@ -61,8 +62,11 @@ pub fn joined(files: &[String]) -> String {
 }
 
 /// Only the commit runs the hooks of the project. The others are for its branches: a `post-checkout` that installs packages or
-/// cleans has nothing to do in a layer.
-const WITHOUT_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
+/// cleans has nothing to do in a layer. Git looks for them inside a file, and finds none. Git LFS installs its hooks there
+/// too, and with the name of a folder it would create it.
+fn without_hooks(layer: &ActiveLayer) -> String {
+    format!("core.hooksPath={}/HEAD", layer.admin)
+}
 
 /// To a hook with a layer as its repository, the whole project is something to clean. Git refuses this value and shows it.
 /// `git stash -u` cleans too, and fails before it changes the files.
@@ -104,6 +108,7 @@ impl Repo {
             config: config.iter().map(|value| (*value).to_owned()).collect(),
             args: args.into_iter().map(|arg| arg.as_ref().to_owned()).collect(),
             in_cwd: false,
+            with_hooks: false,
             untranslated: false,
             input: None,
         }
@@ -112,8 +117,8 @@ impl Repo {
     /// Hands the terminal to Git, with its pager.
     pub fn hand_over(&self, layer: Option<&ActiveLayer>, command: &str, args: &[String]) -> Result<i32> {
         let mut git = self.command(&self.cwd, layer);
-        if layer.is_some() {
-            git.args(WITHOUT_HOOKS);
+        if let Some(layer) = layer {
+            git.arg("-c").arg(without_hooks(layer));
         }
         with_terminal(git, command, args)
     }
@@ -218,6 +223,12 @@ impl<'a> Git<'a> {
         self
     }
 
+    /// Only for `git add`, which runs none that matters: it is when Git LFS installs the hook that sends its files in a push.
+    pub fn with_hooks(mut self) -> Self {
+        self.with_hooks = true;
+        self
+    }
+
     /// The answer is read by the program, so it cannot be translated.
     pub fn untranslated(mut self) -> Self {
         self.untranslated = true;
@@ -253,8 +264,8 @@ impl<'a> Git<'a> {
         let name = self.name();
         let mut command = repo.command(if self.in_cwd || repo.root.is_empty() { &repo.cwd } else { &repo.root }, self.layer);
         command.args(options);
-        if self.layer.is_some() {
-            command.args(WITHOUT_HOOKS);
+        if let Some(layer) = self.layer.filter(|_| !self.with_hooks) {
+            command.arg("-c").arg(without_hooks(layer));
         }
         for value in &self.config {
             command.arg("-c").arg(value);

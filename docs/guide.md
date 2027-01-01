@@ -14,7 +14,7 @@ git layer add ai .               # the layer
 git layer commit ai -m 'Rules'   # only layer/ai
 ```
 
-`git add .` never takes the files of a layer that is on. **A new file belongs to nobody until you add it**, and goes to whoever adds it first: with new files on both sides, name the paths, as in `git layer add ai .claude`. `git status` shows the project, and `git layer status` shows the layers.
+`git add .` does not take the files of a layer that is on, unless a `!` rule in a `.gitignore` shows them to Git; `git layer add` tells you when that happens. **A new file belongs to nobody until you add it**, and goes to whoever adds it first: with new files on both sides, name the paths, as in `git layer add ai .claude`. `git status` shows the project, and `git layer status` shows the layers.
 
 ## Move files from the main branch to a layer
 
@@ -80,6 +80,8 @@ Until that folder is removed, `git layer commit` refuses: the merge would undo a
 
 > **Run `git layer status` first.** If the layer has pending changes, Git then refuses to switch until you commit them. Without it, Git does not know about edits you have just made, and replaces them.
 
+That branch does not have the project's `.gitignore`. What it kept out, such as `.env`, is not ignored there: name the files in `git add`.
+
 ## Several worktrees
 
 The same layer can be on in more than one worktree. After a commit in one, `git layer status` in the others says that the branch moved, and `git layer on ai` updates them.
@@ -90,9 +92,9 @@ The same layer can be on in more than one worktree. After a commit in one, `git 
 
 | What happened | What to do |
 | --- | --- |
-| Files of the layer disappeared (`git clean -x`, or deleted by hand) | `git layer restore ai .` from the project's root folder |
+| Files of the layer disappeared (`git clean -x`, or deleted by hand) | `git layer restore ai <files>`. `git layer status` lists them. With `.` it also discards your edits in the other files |
 | You want to discard an edit | `git layer restore ai <file>` |
-| `git add -f` put a layer's file in the main branch | `git rm --cached <file>`, then `git layer on ai` |
+| `git add -f`, or a `!` rule, put a layer's file in the main branch | `git rm --cached <file>`, commit that if the file was in a commit, then `git layer on ai` |
 | An update could not replace a file | Close the program that has it open and run `git layer on ai` again |
 | The layer's branch was deleted | The command that `git layer off ai` shows |
 | The computer stopped in the middle of `on` or `off` | Run the same command again |

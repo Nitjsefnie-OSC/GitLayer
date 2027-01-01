@@ -154,6 +154,15 @@ fn explain_hidden(layer: &LayerStatus) -> Vec<String> {
     lines
 }
 
+fn print_unseen(core: &GitLayer, layer: &str) -> Result<()> {
+    let files = core.unseen()?;
+    if !files.is_empty() {
+        say(&format!("Git does not show these files of yours, because a layer has the same paths in another worktree: {}", engine::preview(&files)));
+        say(&format!("  To put them in a layer: git layer add -f {layer} {}", list(&files)));
+    }
+    Ok(())
+}
+
 /// Printed by Git after a switch, so it only speaks when a layer changed.
 fn print_switch(reports: &[SwitchReport]) {
     for SwitchReport { name, branch, selected, hidden, back } in reports {
@@ -333,11 +342,15 @@ fn run() -> Result<i32> {
     let has = |rest: &[String], option: &str| rest.iter().any(|arg| arg == option);
     match command.as_str() {
         "list" | "status" => {
-            let layers = GitLayer::open(&cwd, has(&rest, "--read-only"))?.status()?;
+            let mut core = GitLayer::open(&cwd, has(&rest, "--read-only"))?;
+            let layers = core.status()?;
             if has(&rest, "--json") {
                 say(&status_json(&layers))
             } else {
-                print_status(&layers, command == "status")
+                print_status(&layers, command == "status");
+                if command == "status" {
+                    print_unseen(&core, "<layer>")?;
+                }
             }
             return Ok(0);
         }
@@ -363,6 +376,7 @@ fn run() -> Result<i32> {
         "off" => {
             core.off(name)?;
             say(&format!("{shown}: inactive"));
+            print_unseen(&core, "<layer>")?;
         }
         "add" => {
             if rest.first().is_some_and(|arg| arg == "--") {
@@ -374,9 +388,13 @@ fn run() -> Result<i32> {
                 let folders = list(&result.empty);
                 say(&format!("  Nothing to add in {folders}\n  For a file that the project ignores: git layer add -f {shown} <file>"));
             }
+            if !result.exposed.is_empty() {
+                say(&format!("  git add . also takes these to the project, because of a ! rule in a .gitignore: {}", engine::preview(&result.exposed)));
+            }
             if !result.skipped.is_empty() {
                 warn(&result.skipped);
             }
+            print_unseen(&core, shown)?;
         }
         "commit" if name.is_none() => return commit_pending(&mut core),
         "commit" => return core.commit(name, &rest),

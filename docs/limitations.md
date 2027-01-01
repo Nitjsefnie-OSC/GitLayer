@@ -17,8 +17,9 @@ To regular Git, the files of a layer are ignored files, and **Git overwrites or 
 
 It can also happen to files that are not the layer's:
 
-- **In another worktree of the same repository.** The ignore rules are shared by all of them. A file of yours with a path that a layer has here is ignored there too, and Git does not warn before replacing it or deleting that worktree.
-- **What a `.gitignore` of the layer ignores.** While the layer is on, its rules count for the whole project: a new file of yours that matches one is not in `git status`, and Git replaces it without asking.
+- **In another worktree of the same repository.** The ignore rules are shared by all of them. A file of yours with a path that a layer has here is ignored there too, and Git does not warn before replacing it or deleting that worktree, even with every layer off there. `git layer status`, `add` and `off` name these files.
+- **What a `.gitignore` of the layer ignores.** While the layer is on, its rules count for the whole project: a new file of yours that matches one is not in `git status`, and Git replaces it without asking. When the layer is off, `git add .` takes what only those rules kept out.
+- **What a `.gitattributes` of the layer matches.** While the layer is on, it also counts for the files of the project: with `*.bin filter=lfs`, Git commits them to the main branch as Git LFS pointers, and with `*.txt text` it changes their line endings.
 - **What you put in a folder that has the place of a layer file**, when the name of that file has a dot, such as `conf.d`: Git ignores the folder too.
 - **An ignored file inside a folder of the layer**, such as `conf/mine.local`, when you switch to a branch where `conf` is a file. Git does it with any folder where everything is ignored.
 
@@ -26,7 +27,7 @@ It can also happen to files that are not the layer's:
 
 - **Search tools may skip layer files**, because they follow Git's ignore rules. This includes the search of VS Code and tools based on ripgrep, such as those of AI agents. A file called `.ignore` with lines such as `!/tests/**` makes ripgrep find them again; a folder that starts with a dot also needs `!/.name/`. This repository has [one](../.ignore).
 - A new file is in no layer until you add it, even inside a folder that belongs to one. `git add .` puts it in the main branch.
-- `git add -f`, and `!` rules in `.gitignore`, can put a layer's file in the main branch. `git layer status` says so and shows how to undo it.
+- `git add -f`, and `!` rules in `.gitignore`, can put a layer's file in the main branch. Until you commit it there, `git layer status` shows how to undo it; after that, see the [guide](guide.md#bring-files-back).
 - After regular Git commands other than a branch switch, the layers adjust on the next `git layer` command.
 - `git mv` of a folder takes the layer's files that are inside. To the layer they were deleted: move them back, or add them in the new place with `git layer add`.
 - `git layer add` and `commit` wait for a Git command that is writing in the project, and refuse after two seconds. An open `git commit -a` counts as one.
@@ -38,7 +39,7 @@ It can also happen to files that are not the layer's:
 - With more than 1,000 layer files, `core.untrackedCache=true` is written to the repository's configuration and stays there.
 - The paths of `git layer add` are literal, without globs. Those of `git layer restore` and `commit` are Git's: `"[c].md"` also means `c.md`, and `":(literal)[c].md"` means only that file.
 - A file in a submodule belongs to that repository: use `git layer` inside its folder. When a layer has a submodule, `off` leaves its folder on disk, as `git switch` does.
-- **The project's hooks run only in `git layer commit`.** An update, `restore` and `off` do not call them, so a `post-checkout` that installs packages does not run. Hooks written in Git's configuration (`hook.<name>.command`) still run.
+- **The project's hooks run only in `git layer commit`**, and `post-index-change` also in `add`. An update, `restore` and `off` do not call them, so a `post-checkout` that installs packages does not run. Hooks written in Git's configuration (`hook.<name>.command`) still run.
 - During `git layer commit`, the hooks see only the files of the layer, and the ones that a `!` rule in a `.gitignore` shows: a hook with `git add -A` puts those in the layer. `git clean` and `git stash -u` are refused there, because they would take the project off the disk; `--no-verify` commits without hooks. The second one leaves an entry in your stash each time. A hook that runs `git stash pop` without checking that it stashed something brings back an old entry of yours. Regular Git refuses when the same files have other edits; in a layer it writes over them, and the message says how to see what they had.
 - On Windows, a folder with accents renamed only in capitals, such as `ação` to `AÇÃO`, stops being ignored until the next `git layer add`.
 - Windows refuses paths over 260 characters unless `core.longpaths` is `true`.

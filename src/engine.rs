@@ -49,6 +49,8 @@ pub struct AddResult {
     pub skipped: String,
     /// Requested folders where the layer has nothing and there was nothing to add.
     pub empty: Vec<String>,
+    /// New files that Git still shows to the project, because of a `!` rule.
+    pub exposed: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -287,7 +289,7 @@ fn split_exclude(text: &[u8]) -> Result<(Vec<u8>, BTreeSet<String>)> {
     let Some(start) = find(text, BEGIN) else { return Ok((text.to_vec(), BTreeSet::new())) };
     let Some(length) = find(&text[start..], END) else {
         return fail(
-            "The block of GitLayer in .git/info/exclude lost its last line. Delete what is left of it, from \"# >>> gitlayer\" on, and run this again.",
+            "The block of GitLayer in .git/info/exclude lost its last line. Delete the line \"# >>> gitlayer\" and the paths of layers below it, and run this again.",
         );
     };
     let (block, rest) = (&text[start + BEGIN.len()..start + length], &text[start + length + END.len()..]);
@@ -1191,7 +1193,8 @@ impl GitLayer {
                 rules.extend(coming.split('\n').filter(|rule| written.contains(*rule)).map(str::to_owned));
             }
             let submodules = layer.files.owned().any(|path| path == ".gitmodules");
-            for path in layer.files.owned() {
+            // Not those of staged deletions: a file that appears there is a new one of the user, and Git must show it.
+            for path in &layer.files.visible {
                 let submodule = submodules
                     || (like_a_folder(path)
                         && if layer.here {
@@ -1431,7 +1434,7 @@ impl GitLayer {
     fn explain_aside(&self, name: &str) -> Result<Option<String>> {
         Ok(self.stash()?.iter().position(|entry| self.is_aside(entry, name)).map(|position| {
             format!(
-                "Edits of yours to {name}, from an update that did not finish, are in git stash. Run git layer on {name} to put them back. To see them: git stash show -p \"stash@{{{position}}}\""
+                "Edits of yours to {name}, from an update that did not finish, are in git stash. Run git layer on {name} to put them back.\n  To see them: git stash show -p \"stash@{{{position}}}\"\n  If you no longer want them: git stash drop \"stash@{{{position}}}\""
             )
         }))
     }
@@ -1596,6 +1599,19 @@ impl GitLayer {
         }
         let name = &self.layers[at].name;
         fail(format!("Another Git command is using layer {name}. When it ends, run git layer on {name} again."))
+    }
+
+    /// Files of the user in this folder that Git does not show, because a layer has the same paths in another worktree: the
+    /// rules are shared by all of them.
+    pub fn unseen(&self) -> Result<Vec<String>> {
+        let (here, there): (Vec<&ActiveLayer>, Vec<&ActiveLayer>) = self.layers.iter().partition(|layer| layer.here);
+        if there.is_empty() {
+            return Ok(Vec::new());
+        }
+        let own = PathSet::new(here.iter().flat_map(|layer| layer.files.visible.iter().chain(&layer.files.hidden)));
+        let paths: BTreeSet<&String> = there.iter().flat_map(|layer| &layer.files.visible).collect();
+        let free: Vec<String> = paths.into_iter().filter(|file| !own.conflicts(file) && !self.main.conflicts(file)).cloned().collect();
+        self.present(&free)
     }
 
     /// Paths of the other layers in this folder.
@@ -2441,7 +2457,7 @@ impl GitLayer {
             && !updating
             && let Some(waiting) = self.explain_aside(&name)?
         {
-            return fail(format!("{waiting}\nIf you no longer want them, take them out with git stash drop, and then turn the layer off."));
+            return fail(waiting);
         }
         let Some(at) = active else {
             return if self.tips.contains_key(&name) { Ok(()) } else { fail(format!("Layer {name} does not exist.")) };
@@ -2643,7 +2659,7 @@ impl GitLayer {
             }
         }
         if selected.is_empty() {
-            return Ok(AddResult { updated: 0, added: 0, skipped, empty });
+            return Ok(AddResult { updated: 0, added: 0, skipped, empty, exposed: Vec::new() });
         }
         for folder in self.links(&selected)? {
             let link = PathSet::new([&folder]);
@@ -2656,6 +2672,8 @@ impl GitLayer {
         let hidden: HashSet<&String> = layer.files.hidden.iter().collect();
         let shown: Vec<String> = free.iter().filter(|file| hidden.contains(file)).cloned().collect();
         // Git reads the files between the two looks at the project. If it changed there, they can be the ones of another branch.
+        let mut before = if shown.is_empty() { HashMap::new() } else { self.staged_hidden(at)? };
+        before.retain(|file, _| shown.contains(file));
         let same = |core: &Self| core.same_project(core.layers[at].files.visible.iter().chain(&selected), "Nothing was staged; run this again.");
         let mut tries = 1;
         while self
@@ -2679,7 +2697,17 @@ impl GitLayer {
         if !staged?.ok() {
             self.reserve(at, true)?;
         }
-        Ok(AddResult { updated: own.len(), added: free.len(), skipped, empty })
+        self.warn_of_replaced(at, before)?;
+        let mut exposed = Vec::new();
+        if !free.is_empty() {
+            let answer = self.repo.git(["check-ignore", "-z", "--stdin"]).input(joined(&free)).attempt()?;
+            // 1: none of them is ignored.
+            if answer.code <= 1 {
+                let ignored: HashSet<String> = answer.list().into_iter().collect();
+                exposed.extend(free.iter().filter(|file| !ignored.contains(*file)).cloned());
+            }
+        }
+        Ok(AddResult { updated: own.len(), added: free.len(), skipped, empty, exposed })
     }
 
     /// Takes these files from disk to the index. `shown` were hidden, and a folder is in the place of the `replaced` ones.
@@ -2692,6 +2720,7 @@ impl GitLayer {
             self.repo
                 .git_with(config, ["add", "-A", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"])
                 .layer(&self.layers[at])
+                .with_hooks()
                 .input(joined(&named))
                 .run()?;
         }
@@ -2983,13 +3012,25 @@ impl GitLayer {
             core.hide(at, &again)?;
             Ok(code)
         })?;
-        let after = if before.is_empty() { HashMap::new() } else { self.staged_hidden(at)? };
+        self.warn_of_replaced(at, before)?;
+        Ok(code)
+    }
+
+    /// Says where what was staged in files that were hidden is, when the index does not have it any more.
+    fn warn_of_replaced(&self, at: usize, before: HashMap<String, String>) -> Result<()> {
+        if before.is_empty() {
+            return Ok(());
+        }
+        // <mode> <content> <stage>\t<path>
+        let now = self.repo.git(["ls-files", "-s", "-z"]).layer(&self.layers[at]).run()?.list();
+        let now: HashSet<(&str, &str)> =
+            now.iter().filter_map(|entry| entry.split_once('\t')).filter_map(|(version, file)| Some((file, version.split(' ').nth(1)?))).collect();
         for (file, content) in before {
-            if after.get(&file) != Some(&content) {
-                warn(&format!("{file}: what was staged is not on disk, because the file is hidden. This shows it: git cat-file blob {content}"));
+            if !now.contains(&(file.as_str(), content.as_str())) {
+                warn(&format!("{file}: what was staged is not on disk, because the file was hidden. This shows it: git cat-file blob {content}"));
             }
         }
-        Ok(code)
+        Ok(())
     }
 
     /// What is staged in the hidden files, which is not on disk.
