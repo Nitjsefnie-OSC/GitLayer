@@ -1474,7 +1474,7 @@ for (const [command, place] of [['add', 'ls-files --others'], ['add', 'add -A -f
     seed(f, 'ai', { 'a.md': 'one\n', 'b.md': 'one\n' });
     f.write('b.md', 'two\n');
     const { status, stderr } = meanwhile(f, place, 'merge --ff-only theirs', [command, 'ai', ...(command === 'add' ? ['.'] : ['-am', 'mine'])]);
-    assert.deepEqual([status, /has just received files that are also the layer's: a\.md/.test(stderr)], [1, true], stderr);
+    assert.deepEqual([status, /has just received files that are also the layer's: a\.md\. /.test(stderr)], [1, true], stderr);
     f.layer(['commit', 'ai', '-am', 'mine']);
     assert.deepEqual([f.git(['show', 'layer/ai:a.md']), f.git(['show', 'layer/ai:b.md'])], ['one\n', 'two\n']);
   }));
